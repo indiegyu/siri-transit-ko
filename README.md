@@ -4,6 +4,7 @@
 
 - 장소 검색: **Kakao Local 키워드 검색 API**
 - 경로 탐색: **SK open API TMAP** — 대중교통(`/transit/routes`), 자동차(`/tmap/routes`), 보행자(`/tmap/routes/pedestrian`)
+- 대중교통 fallback: TMAP 대중교통 호출이 실패(일 10건 한도 초과 403/429, 장애)하거나 경로가 없으면 **ODsay LAB 대중교통 길찾기**(`searchPubTransPathT`, Basic 일 30건 무료)로 자동으로 다시 조회해 같은 형식의 시리 안내 문장으로 돌려줍니다. (`ODSAY_API_KEY` 시크릿이 있을 때만, TMAP이 성공하면 ODsay는 호출하지 않음)
 - `mode` 파라미터로 대중교통 · 택시(자동차) · 도보를 고르거나 비교할 수 있습니다. 기본값 `auto`는 대중교통과 택시를 함께 조회해 비교하고, 목적지에 `도보`·`걸어서`·`택시`·`차로` 같은 키워드가 붙으면 그 수단으로 자동 전환합니다.
 - 외부 런타임 의존성 없이 표준 Web Fetch API만 사용합니다. (Node 의존성은 배포용 devDependency `wrangler`뿐)
 - 기본 응답은 `text/plain; charset=utf-8` 한국어 문장 한 덩어리라, 단축어의 **"텍스트 말하기"** 액션에 그대로 넣어 시리가 읽게 할 수 있습니다.
@@ -23,6 +24,7 @@
    - `car` / `taxi`: 자동차 API만 호출해 차·택시 시간·거리를 안내합니다.
    - `all`: 대중교통 + 택시 + 도보 3가지를 모두 조회해 비교 요약합니다.
    - `transit`: 대중교통만 조회합니다(비교 문구 없음).
+   - **대중교통 fallback**: TMAP 대중교통이 일 10건 한도 초과(403/429 등)·장애로 실패하거나 경로를 주지 않으면, `ODSAY_API_KEY`가 등록된 경우 ODsay LAB `searchPubTransPathT`를 자동 호출해 소요시간·환승·요금·버스/지하철 노선·정류장·`arriveBy`까지 같은 형식으로 안내합니다. (ODsay WEB 키는 등록 도메인을 `Referer`/`Origin` 헤더로 비교하므로 Worker가 그 헤더를 붙여 호출합니다.) `forceOdsay=1`(또는 `true`/`yes`)을 주면 TMAP 대중교통을 건너뛰고 ODsay로만 조회합니다(디버그·검증용).
 4. 응답의 첫 번째 경로(총 소요시간, 환승 횟수, 요금, 도보·버스·지하철 구간)를 정리해 시리가 듣기 편한 한국어 문장을 만듭니다.
 5. `arriveBy`(도착 희망 시각)가 있으면 **Asia/Seoul(UTC+9)** 기준으로 권장 출발 시각을 계산합니다.
    - 권장 출발 시각 = 목표 도착 시각 − 총 소요시간 − 여유 5분
@@ -73,6 +75,7 @@
 | `origin` | `from` | 아니오 | 출발지. 비우거나 `현재 위치`, `내 위치`, `지금 위치`, `여기`, `여기서`, `현재 위치에서` 등이면 현재 위치 좌표 사용. 장소명이면 Kakao 검색으로 좌표 조회 |
 | `arriveBy` | `arrive_by`, `arrive`, `by` | 아니오 | 도착 희망 시각. `14:30`, `오후 3시`, `3시 반`, `15시 20분`, `저녁 7시 30분`, `세 시 반`, `정오`, `자정` 등. `walk`·`car` 모드에서도 해당 수단의 소요시간으로 권장 출발 시각을 계산 |
 | `mode` | `routeMode`, `travelMode` | 아니오 | `auto`(기본) / `transit` / `car`(`taxi`) / `walk` / `all`. 모르는 값은 `auto`로 처리 |
+| `forceOdsay` | `force_odsay` | 아니오 | `1`·`true`·`yes`이면 TMAP 대중교통을 건너뛰고 ODsay로만 조회(디버그·검증용, `ODSAY_API_KEY` 필요) |
 | `format` | — | 아니오 | `text`(기본) 또는 `json` |
 
 이동 수단 키워드 자동 감지 (`mode`가 비어 있거나 `auto`일 때)
@@ -161,6 +164,7 @@
 - `mode`는 실제 처리한 수단이다: `transit` / `car` / `walk` / `all` / `transit+car`(auto 비교). `requestedMode`는 요청에서 정규화한 값(`auto` 등).
 - `routes`에는 조회한 수단별 요약이 들어간다. `car`·`walk` 요약은 `distanceMeters`·`distanceText`를 가진다.
 - `summary`는 대표 수단의 요약이다(대중교통이 있으면 `transit`, 단독 모드면 그 수단).
+- `summary.source`는 대중교통 경로를 어디서 받았는지다: TMAP이면 `"tmap"`, TMAP 실패로 ODsay fallback을 쓰면 `"odsay"`.
 - `itinerary`는 대중교통 구간 목록이고, `walk`·`car` 단독 응답에서는 `null`이다.
 - `origin.name`은 현재 위치 출발일 때 `null`이고 `origin.source`가 `"current"`입니다.
 - 오류일 때도 `speech`, `mode`, `requestedMode`, `origin`, `destination`, `summary`, `routes`, `itinerary`, `error` 키가 모두 있고, `error`에 `{ "code", "message" }`가 들어갑니다.
@@ -196,6 +200,9 @@ curl 'https://siri-transit-ko.<서브도메인>.workers.dev/?lat=35.1374&lng=129
 # 3가지 수단 비교
 curl 'https://siri-transit-ko.<서브도메인>.workers.dev/?lat=35.1374&lng=129.0632&dest=부산역&mode=all'
 
+# ODsay fallback 경로를 바로 확인 (TMAP 대중교통 미호출)
+curl 'https://siri-transit-ko.<서브도메인>.workers.dev/?lat=35.1374&lng=129.0632&dest=부산역&mode=transit&forceOdsay=1'
+
 # 출발지 지정 + 도착 희망 시각 + JSON
 curl 'https://siri-transit-ko.<서브도메인>.workers.dev/?lat=35.1374&lng=129.0632&origin=서면역&dest=부산역&arriveBy=오후%203시%20반&format=json'
 
@@ -218,10 +225,14 @@ curl -X POST 'https://siri-transit-ko.<서브도메인>.workers.dev/' \
 2. **TMAP appKey**
    - [SK open API](https://openapi.sk.com) 가입 → **TMAP** 상품 신청 (대중교통 경로안내 · 자동차 경로안내 · 보행자 경로안내)
    - 발급된 **appKey** 복사
+3. **ODsay LAB API 키** (대중교통 fallback용, 선택이지만 등록 권장)
+   - [ODsay LAB](https://lab.odsay.com) 회원가입 → Application → 애플리케이션 등록 → 서비스 유형 **Basic**(무료, 일 30건)
+   - 서비스 플랫폼 환경은 **URI (Service URI)** 를 체크하고, `src/index.js`의 `ODSAY_REFERER`에 해당하는 도메인을 **프로토콜 없이** 입력 (예: `siri-transit-ko.smpckitchen-worker.workers.dev`)
+   - 개요 화면의 API Key를 복사 — ODsay WEB 키는 요청의 `Referer`/`Origin`이 등록 도메인인지로 인증하므로, Worker는 `ODSAY_REFERER`를 Referer/Origin 헤더에 넣어 호출합니다. (등록 도메인을 바꾸면 `ODSAY_REFERER`도 함께 고칩니다)
 
-> 대중교통 경로안내는 무료 한도가 하루 10건 정도로 작습니다. `walk`·`car`(taxi) 모드는 같은 appKey로 자동차·보행자 API(일 1,000건 무료)만 호출해 대중교통 한도를 추가로 쓰지 않습니다. `auto`(키워드 없음)와 `all`은 대중교통을 함께 조회합니다.
+> 대중교통 경로안내는 무료 한도가 하루 10건 정도로 작습니다. `walk`·`car`(taxi) 모드는 같은 appKey로 자동차·보행자 API(일 1,000건 무료)만 호출해 대중교통 한도를 추가로 쓰지 않습니다. `auto`(키워드 없음)와 `all`은 대중교통을 함께 조회합니다. TMAP 대중교통 한도를 다 쓰면(403/429 등) `ODSAY_API_KEY`가 등록된 경우 ODsay(일 30건)로 자동 fallback합니다.
 
-> 두 키 모두 Cloudflare에 시크릿으로만 저장합니다. 저장소·URL·단축어에 적지 마세요.
+> 세 키 모두 Cloudflare에 시크릿으로만 저장합니다. 저장소·URL·단축어에 적지 마세요.
 
 ### 2) Cloudflare 로그인 · 시크릿 등록 · 배포
 
@@ -230,6 +241,7 @@ npm install
 npx wrangler login
 npx wrangler secret put KAKAO_REST_API_KEY   # 실행 후 프롬프트에 REST API 키 붙여넣기
 npx wrangler secret put TMAP_APP_KEY         # 실행 후 프롬프트에 appKey 붙여넣기
+npx wrangler secret put ODSAY_API_KEY        # 실행 후 프롬프트에 ODsay LAB API 키 붙여넣기 (fallback)
 npm run deploy                               # = npx wrangler deploy
 ```
 
@@ -237,7 +249,7 @@ npm run deploy                               # = npx wrangler deploy
 
 ```bash
 curl https://siri-transit-ko.<서브도메인>.workers.dev/health
-# {"ok":true,"service":"siri-transit-ko","time":"...","keys":{"kakao":true,"tmap":true}}
+# {"ok":true,"service":"siri-transit-ko","time":"...","keys":{"kakao":true,"tmap":true,"odsay":true}}
 ```
 
 `keys`가 `false`면 해당 시크릿이 등록되지 않은 것입니다.
@@ -257,6 +269,7 @@ npm run dev       # wrangler dev — 로컬 Worker 실행
 ```ini
 KAKAO_REST_API_KEY=...
 TMAP_APP_KEY=...
+ODSAY_API_KEY=...
 ```
 
 ---
@@ -297,7 +310,7 @@ TMAP_APP_KEY=...
 | `현재 위치를 알 수 없습니다` | 단축어에서 `위치 세부사항 가져오기`의 `위도`·`경도`가 URL의 `lat`·`lng`에 들어갔는지, 위치 권한이 허용인지 확인 |
 | `대중교통 경로를 찾지 못했습니다` | 출발지·목적지가 너무 가깝거나 도서·산간인지 확인. 가까운 역·정류장 이름으로 시도 |
 | `도보/차량 경로를 찾지 못했습니다` | 목적지가 너무 가깝거나 차량 진입이 안 되는 곳인지 확인. `mode=transit`으로 대중교통 안내 시도 |
-| `경로를 불러오지 못했습니다` / `검색에 실패했습니다` | TMAP·Kakao 키 오류(401 등) 또는 무료 한도 초과. 콘솔에서 키·사용량 확인 |
+| `대중교통 경로를 불러오지 못했습니다` / `경로를 찾지 못했습니다` | TMAP·Kakao 키 오류(401 등) 또는 대중교통 무료 한도 초과. `ODSAY_API_KEY`가 등록돼 있으면 한도 초과·장애 시 ODsay로 자동 fallback합니다. `/health`의 `keys`와 콘솔 사용량 확인 |
 
 ---
 

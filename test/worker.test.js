@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import worker, {
+  ODSAY_REFERER,
   attachJosa,
   buildArriveBySentence,
   buildLegsSentence,
@@ -16,6 +17,9 @@ import worker, {
   isCurrentLocationPhrase,
   normalizeMode,
   parseItinerary,
+  parseOdsayPath,
+  parseOdsayResponse,
+  parseOdsaySubPath,
   parseTimeExpression,
   parseTmapRoute,
 } from '../src/index.js';
@@ -139,6 +143,299 @@ const TMAP_WALK_SAMPLE = {
   ],
 };
 
+const ODSAY_SAMPLE = {
+  "result": {
+    "searchType": 0,
+    "outTrafficCheck": 0,
+    "busCount": 10,
+    "subwayCount": 0,
+    "subwayBusCount": 5,
+    "pointDistance": 6389,
+    "startRadius": 700,
+    "endRadius": 700,
+    "path": [
+      {
+        "pathType": 2,
+        "info": {
+          "trafficDistance": 9368.0,
+          "totalWalk": 262,
+          "totalTime": 37,
+          "payment": 1550,
+          "busTransitCount": 1,
+          "subwayTransitCount": 0,
+          "firstStartStation": "용호사거리",
+          "lastEndStation": "부산역",
+          "totalStationCount": 21,
+          "busStationCount": 21,
+          "subwayStationCount": 0,
+          "totalDistance": 9630.0,
+          "totalWalkTime": -1,
+          "checkIntervalTime": 100,
+          "checkIntervalTimeOverYn": "N",
+          "totalIntervalTime": 7
+        },
+        "subPath": [
+          {
+            "trafficType": 3,
+            "distance": 98,
+            "sectionTime": 1
+          },
+          {
+            "trafficType": 2,
+            "distance": 9368,
+            "sectionTime": 34,
+            "stationCount": 21,
+            "lane": [
+              {
+                "busNo": "27",
+                "type": 1,
+                "busID": 71044,
+                "busLocalBlID": "5200027000",
+                "busCityCode": 7000,
+                "busProviderCode": 11
+              }
+            ],
+            "intervalTime": 7,
+            "startName": "용호사거리",
+            "endName": "부산역",
+            "startID": 624680,
+            "startStationCityCode": 7000,
+            "startStationProviderCode": 11,
+            "startLocalStationID": "181570304",
+            "startArsID": "07137",
+            "endID": 5013542,
+            "endStationCityCode": 7000,
+            "endStationProviderCode": 11,
+            "endLocalStationID": "509960000",
+            "endArsID": "03719",
+            "passStopList": {
+              "stations": [
+                {
+                  "index": 0,
+                  "stationID": 624680,
+                  "stationName": "용호사거리"
+                },
+                {
+                  "index": 1,
+                  "stationID": 624678,
+                  "stationName": "이기대입구"
+                },
+                {
+                  "index": 2,
+                  "stationID": 624676,
+                  "stationName": "용문중학교"
+                },
+                {
+                  "index": 20,
+                  "stationID": 5013541,
+                  "stationName": "초량역.초량교차로"
+                },
+                {
+                  "index": 21,
+                  "stationID": 5013542,
+                  "stationName": "부산역"
+                }
+              ]
+            }
+          },
+          {
+            "trafficType": 3,
+            "distance": 164,
+            "sectionTime": 2
+          }
+        ]
+      },
+      {
+        "pathType": 3,
+        "info": {
+          "trafficDistance": 13580.0,
+          "totalWalk": 571,
+          "totalTime": 48,
+          "payment": 1600,
+          "busTransitCount": 1,
+          "subwayTransitCount": 2,
+          "firstStartStation": "용호사거리",
+          "lastEndStation": "부산역",
+          "totalStationCount": 21,
+          "busStationCount": 10,
+          "subwayStationCount": 11,
+          "totalDistance": 14151.0,
+          "totalWalkTime": -1,
+          "checkIntervalTime": 100,
+          "checkIntervalTimeOverYn": "N",
+          "totalIntervalTime": 17
+        },
+        "subPath": [
+          {
+            "trafficType": 3,
+            "distance": 321,
+            "sectionTime": 5
+          },
+          {
+            "trafficType": 2,
+            "distance": 3680,
+            "sectionTime": 17,
+            "stationCount": 10,
+            "lane": [
+              {
+                "busNo": "24",
+                "type": 1,
+                "busID": 71043,
+                "busLocalBlID": "5200024000",
+                "busCityCode": 7000,
+                "busProviderCode": 11
+              }
+            ],
+            "intervalTime": 5,
+            "startName": "용호사거리",
+            "endName": "남구청(못골역)",
+            "startID": 626922,
+            "startStationCityCode": 7000,
+            "startStationProviderCode": 11,
+            "startLocalStationID": "180800101",
+            "startArsID": "07136",
+            "endID": 626389,
+            "endStationCityCode": 7000,
+            "endStationProviderCode": 11,
+            "endLocalStationID": "180220301",
+            "endArsID": "07165",
+            "passStopList": {
+              "stations": [
+                {
+                  "index": 0,
+                  "stationID": 626922,
+                  "stationName": "용호사거리"
+                },
+                {
+                  "index": 1,
+                  "stationID": 624678,
+                  "stationName": "이기대입구"
+                },
+                {
+                  "index": 9,
+                  "stationID": 623480,
+                  "stationName": "못골시장"
+                },
+                {
+                  "index": 10,
+                  "stationID": 626389,
+                  "stationName": "남구청(못골역)"
+                }
+              ]
+            }
+          },
+          {
+            "trafficType": 3,
+            "distance": 37,
+            "sectionTime": 1
+          },
+          {
+            "trafficType": 1,
+            "distance": 4400,
+            "sectionTime": 10,
+            "stationCount": 5,
+            "lane": [
+              {
+                "name": "부산 2호선",
+                "subwayCode": 72,
+                "subwayCityCode": 7000
+              }
+            ],
+            "intervalTime": 6,
+            "startName": "못골",
+            "endName": "서면",
+            "way": "서면",
+            "wayCode": 2,
+            "door": "5-4",
+            "startID": 70214,
+            "endID": 70219,
+            "passStopList": {
+              "stations": [
+                {
+                  "index": 0,
+                  "stationID": 70214,
+                  "stationName": "못골"
+                },
+                {
+                  "index": 1,
+                  "stationID": 70215,
+                  "stationName": "지게골"
+                },
+                {
+                  "index": 4,
+                  "stationID": 70218,
+                  "stationName": "전포"
+                },
+                {
+                  "index": 5,
+                  "stationID": 70219,
+                  "stationName": "서면"
+                }
+              ]
+            }
+          },
+          {
+            "trafficType": 3,
+            "distance": 0,
+            "sectionTime": 1
+          },
+          {
+            "trafficType": 1,
+            "distance": 5500,
+            "sectionTime": 10,
+            "stationCount": 6,
+            "lane": [
+              {
+                "name": "부산 1호선",
+                "subwayCode": 71,
+                "subwayCityCode": 7000
+              }
+            ],
+            "intervalTime": 6,
+            "startName": "서면",
+            "endName": "부산역",
+            "way": "부산역",
+            "wayCode": 1,
+            "door": "null",
+            "startID": 70119,
+            "endID": 70113,
+            "endExitNo": "6",
+            "passStopList": {
+              "stations": [
+                {
+                  "index": 0,
+                  "stationID": 70119,
+                  "stationName": "서면"
+                },
+                {
+                  "index": 1,
+                  "stationID": 70118,
+                  "stationName": "범내골"
+                },
+                {
+                  "index": 5,
+                  "stationID": 70114,
+                  "stationName": "초량"
+                },
+                {
+                  "index": 6,
+                  "stationID": 70113,
+                  "stationName": "부산역"
+                }
+              ]
+            }
+          },
+          {
+            "trafficType": 3,
+            "distance": 213,
+            "sectionTime": 3
+          }
+        ]
+      }
+    ]
+  }
+};
+
 const EXPECTED_TRANSIT_ONLY_SPEECH =
   '부산역까지 대중교통으로 약 32분 걸립니다. ' +
   '환승은 1회, 요금은 1,550원입니다. ' +
@@ -164,7 +461,7 @@ function jsonResponse(data, status = 200) {
 }
 
 function installMockFetch(options = {}) {
-  const calls = { kakao: [], tmap: [], tmapCar: [], tmapWalk: [] };
+  const calls = { kakao: [], tmap: [], tmapCar: [], tmapWalk: [], odsay: [] };
   const original = globalThis.fetch;
   globalThis.fetch = async (input, init = {}) => {
     const urlString = String(input);
@@ -198,6 +495,14 @@ function installMockFetch(options = {}) {
         return jsonResponse({ error: 'error' }, options.tmapWalkStatus);
       }
       return jsonResponse(options.tmapWalkResponse ?? TMAP_WALK_SAMPLE);
+    }
+    if (urlString.startsWith('https://api.odsay.com/v1/api/searchPubTransPathT')) {
+      const url = new URL(urlString);
+      calls.odsay.push({ url, headers: init.headers || {} });
+      if (options.odsayStatus && options.odsayStatus !== 200) {
+        return jsonResponse({ error: [{ code: '500', message: 'odsay error' }] }, options.odsayStatus);
+      }
+      return jsonResponse(options.odsayResponse ?? ODSAY_SAMPLE);
     }
     throw new Error(`unexpected fetch: ${urlString}`);
   };
@@ -1086,6 +1391,246 @@ test('mode=car 실패 시 한국어 안내 (자동차 API 500)', async () => {
 });
 
 // ---------------------------------------------------------------------------
+// ODsay fallback 테스트 (TMAP 대중교통 한도 초과·장애 시)
+// ---------------------------------------------------------------------------
+
+const ENV_WITH_ODSAY = { ...ENV, ODSAY_API_KEY: 'test-odsay-key' };
+
+const EXPECTED_ODSAY_BUS_SPEECH =
+  '부산역까지 대중교통으로 약 37분 걸립니다. ' +
+  '환승 없이 요금은 1,550원입니다. ' +
+  '먼저 용호사거리까지 도보로 약 1분 걸립니다. ' +
+  '용호사거리에서 27번 버스를 타고 부산역에서 내립니다. ' +
+  '내려서 목적지까지 도보로 약 2분 걸립니다.';
+
+const EXPECTED_ODSAY_SUBWAY_BUS_SPEECH =
+  '부산역까지 대중교통으로 약 48분 걸립니다. ' +
+  '환승은 2회, 요금은 1,600원입니다. ' +
+  '먼저 용호사거리까지 도보로 약 5분 걸립니다. ' +
+  '용호사거리에서 24번 버스를 타고 남구청(못골역)에서 내려 못골에서 지하철 2호선으로 갈아타고 ' +
+  '서면에서 내려 지하철 1호선으로 갈아타고 부산역에서 내립니다. ' +
+  '내려서 목적지까지 도보로 약 3분 걸립니다.';
+
+test('parseOdsayPath: ODsay 경로를 TMAP과 같은 형태로 파싱', () => {
+  const busItinerary = parseOdsayPath(ODSAY_SAMPLE.result.path[0]);
+  assert.equal(busItinerary.source, 'odsay');
+  assert.equal(busItinerary.totalMinutes, 37);
+  assert.equal(busItinerary.totalTime, 2220);
+  assert.equal(busItinerary.transferCount, 0);
+  assert.equal(busItinerary.fare, 1550);
+  assert.equal(busItinerary.legs.length, 3);
+  assert.equal(busItinerary.legs[0].mode, 'WALK');
+  assert.equal(busItinerary.legs[0].sectionTime, 60);
+  assert.equal(busItinerary.legs[1].mode, 'BUS');
+  assert.equal(busItinerary.legs[1].label, '27번 버스');
+  assert.equal(busItinerary.legs[1].start, '용호사거리');
+  assert.equal(busItinerary.legs[1].end, '부산역');
+  assert.equal(busItinerary.legs[1].sectionTime, 34 * 60);
+  assert.equal(busItinerary.legs[1].stationCount, 5);
+  assert.deepEqual(busItinerary.legs[1].stations, [
+    '용호사거리',
+    '이기대입구',
+    '용문중학교',
+    '초량역.초량교차로',
+    '부산역',
+  ]);
+
+  const subwayItinerary = parseOdsayPath(ODSAY_SAMPLE.result.path[1]);
+  assert.equal(subwayItinerary.totalMinutes, 48);
+  assert.equal(subwayItinerary.transferCount, 2);
+  assert.equal(subwayItinerary.fare, 1600);
+  const subwayLegs = subwayItinerary.legs.filter((leg) => leg.mode === 'SUBWAY');
+  assert.deepEqual(subwayLegs.map((leg) => leg.label), ['지하철 2호선', '지하철 1호선']);
+  assert.equal(subwayLegs[0].start, '못골');
+  assert.equal(subwayLegs[0].end, '서면');
+
+  assert.equal(parseOdsayPath(null), null);
+  assert.equal(parseOdsayPath({ info: { totalTime: 0 } }), null);
+  assert.equal(parseOdsaySubPath(null), null);
+  assert.equal(parseOdsayResponse({ result: { path: [] } }), null);
+  assert.equal(parseOdsayResponse({ error: [{ code: '500' }] }), null);
+});
+
+test('TMAP 한도 초과(403/429)·장애(500) 시 ODsay 자동 fallback으로 한국어 안내', async () => {
+  for (const status of [403, 429, 500]) {
+    await withSilencedConsoleError(async () => {
+      await withMockFetch({ tmapStatus: status }, async (calls) => {
+        const url = transitUrl({ lat: 35.1374, lng: 129.0632, dest: '부산역', mode: 'transit' });
+        const res = await worker.fetch(new Request(url), ENV_WITH_ODSAY);
+        assert.equal(res.status, 200);
+        assert.equal(await res.text(), EXPECTED_ODSAY_BUS_SPEECH);
+        assert.equal(calls.tmap.length, 1); // TMAP 먼저 호출하고
+        assert.equal(calls.odsay.length, 1); // 실패하자 ODsay로 재시도
+        const odsay = calls.odsay[0];
+        assert.equal(odsay.url.searchParams.get('SX'), '129.0632');
+        assert.equal(odsay.url.searchParams.get('SY'), '35.1374');
+        assert.equal(odsay.url.searchParams.get('EX'), '129.0414');
+        assert.equal(odsay.url.searchParams.get('EY'), '35.1151');
+        assert.equal(odsay.url.searchParams.get('apiKey'), 'test-odsay-key');
+        assert.equal(odsay.headers.Referer, ODSAY_REFERER);
+        assert.equal(odsay.headers.Origin, 'https://siri-transit-ko.smpckitchen-worker.workers.dev');
+      });
+    });
+  }
+});
+
+test('ODsay fallback: 버스+지하철 2회 환승 경로 문장', async () => {
+  await withSilencedConsoleError(async () => {
+    const subwayOnly = {
+      result: { ...ODSAY_SAMPLE.result, path: [ODSAY_SAMPLE.result.path[1]] },
+    };
+    await withMockFetch({ tmapStatus: 429, odsayResponse: subwayOnly }, async (calls) => {
+      const url = transitUrl({ lat: 35.1374, lng: 129.0632, dest: '부산역', mode: 'transit' });
+      const res = await worker.fetch(new Request(url), ENV_WITH_ODSAY);
+      assert.equal(res.status, 200);
+      assert.equal(await res.text(), EXPECTED_ODSAY_SUBWAY_BUS_SPEECH);
+      assert.equal(calls.odsay.length, 1);
+    });
+  });
+});
+
+test('ODSAY_API_KEY 없으면 TMAP 실패 시 기존 오류 안내 그대로', async () => {
+  await withSilencedConsoleError(async () => {
+    await withMockFetch({ tmapStatus: 403 }, async (calls) => {
+      const url = transitUrl({ lat: 35.1374, lng: 129.0632, dest: '부산역', mode: 'transit' });
+      const res = await worker.fetch(new Request(url), ENV);
+      assert.equal(res.status, 200);
+      assert.equal(await res.text(), '대중교통 경로를 불러오지 못했습니다. 잠시 후 다시 시도해주세요.');
+      assert.equal(calls.odsay.length, 0);
+    });
+  });
+});
+
+test('TMAP 성공 시에는 ODsay를 호출하지 않는다', async () => {
+  await withMockFetch({}, async (calls) => {
+    const url = transitUrl({ lat: 35.1374, lng: 129.0632, dest: '부산역', mode: 'transit' });
+    const res = await worker.fetch(new Request(url), ENV_WITH_ODSAY);
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), EXPECTED_TRANSIT_ONLY_SPEECH);
+    assert.equal(calls.tmap.length, 1);
+    assert.equal(calls.odsay.length, 0);
+  });
+});
+
+test('TMAP 경로 없음 → ODsay fallback으로 안내', async () => {
+  await withSilencedConsoleError(async () => {
+    const emptyTmap = { metaData: { plan: { itineraries: [] } } };
+    await withMockFetch({ tmapResponse: emptyTmap }, async (calls) => {
+      const url = transitUrl({ lat: 35.1374, lng: 129.0632, dest: '부산역', mode: 'transit' });
+      const res = await worker.fetch(new Request(url), ENV_WITH_ODSAY);
+      assert.equal(res.status, 200);
+      assert.equal(await res.text(), EXPECTED_ODSAY_BUS_SPEECH);
+      assert.equal(calls.tmap.length, 1);
+      assert.equal(calls.odsay.length, 1);
+    });
+  });
+});
+
+test('TMAP 실패 + auto: ODsay 대중교통 안내에 택시 비교를 붙인다', async () => {
+  await withSilencedConsoleError(async () => {
+    await withMockFetch({ tmapStatus: 403 }, async () => {
+      const result = await handleTransit(
+        { lat: 35.1374, lng: 129.0632, dest: '부산역' },
+        ENV_WITH_ODSAY,
+        NOW,
+      );
+      assert.equal(result.ok, true);
+      assert.equal(result.mode, 'transit+car');
+      assert.equal(
+        result.speech,
+        EXPECTED_ODSAY_BUS_SPEECH.replace('약 37분 걸립니다.', '약 37분(택시로는 약 24분) 걸립니다.'),
+      );
+      assert.equal(result.summary.source, 'odsay');
+      assert.equal(result.summary.totalMinutes, 37);
+      assert.equal(result.routes.transit.source, 'odsay');
+      assert.equal(result.routes.car.totalMinutes, 24);
+    });
+  });
+});
+
+test('ODsay fallback + arriveBy: ODsay 소요시간 기준 권장 출발 시각', async () => {
+  await withSilencedConsoleError(async () => {
+    await withMockFetch({ tmapStatus: 403 }, async () => {
+      const result = await handleTransit(
+        { lat: 35.1374, lng: 129.0632, dest: '부산역', mode: 'transit', arriveBy: '16:00' },
+        ENV_WITH_ODSAY,
+        NOW,
+      );
+      assert.equal(result.ok, true);
+      assert.equal(
+        result.speech,
+        EXPECTED_ODSAY_BUS_SPEECH +
+          ' 58분 뒤인 오후 3시 18분까지 출발하시면 오후 3시 55분쯤 도착합니다.',
+      );
+      assert.equal(result.summary.arriveBy.recommendedDeparture, '2026-12-22T15:18:00+09:00');
+      assert.equal(result.summary.arriveBy.isLate, false);
+    });
+  });
+});
+
+test('ODsay도 실패하면 TMAP 오류 안내로 돌아간다', async () => {
+  await withSilencedConsoleError(async () => {
+    const url = transitUrl({ lat: 35.1374, lng: 129.0632, dest: '부산역', mode: 'transit' });
+    await withMockFetch({ tmapStatus: 403, odsayStatus: 500 }, async (calls) => {
+      const res = await worker.fetch(new Request(url), ENV_WITH_ODSAY);
+      assert.equal(await res.text(), '대중교통 경로를 불러오지 못했습니다. 잠시 후 다시 시도해주세요.');
+      assert.equal(calls.odsay.length, 1);
+    });
+    await withMockFetch(
+      { tmapStatus: 403, odsayResponse: { error: [{ code: '500', message: '[ApiKeyAuthFailed]' }] } },
+      async () => {
+        const res = await worker.fetch(new Request(url), ENV_WITH_ODSAY);
+        assert.equal(await res.text(), '대중교통 경로를 불러오지 못했습니다. 잠시 후 다시 시도해주세요.');
+      },
+    );
+    await withMockFetch({ tmapStatus: 403, odsayResponse: { result: {} } }, async () => {
+      const res = await worker.fetch(new Request(url), ENV_WITH_ODSAY);
+      assert.equal(await res.text(), '대중교통 경로를 불러오지 못했습니다. 잠시 후 다시 시도해주세요.');
+    });
+  });
+});
+
+test('forceOdsay=1: TMAP 대중교통 호출 없이 ODsay로 바로 조회', async () => {
+  await withMockFetch({}, async (calls) => {
+    const url = transitUrl({
+      lat: 35.1374,
+      lng: 129.0632,
+      dest: '부산역',
+      mode: 'transit',
+      forceOdsay: '1',
+    });
+    const res = await worker.fetch(new Request(url), ENV_WITH_ODSAY);
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), EXPECTED_ODSAY_BUS_SPEECH);
+    assert.equal(calls.tmap.length, 0);
+    assert.equal(calls.odsay.length, 1);
+  });
+});
+
+test('format=json: 자동 fallback 응답은 summary.source가 "odsay"', async () => {
+  await withSilencedConsoleError(async () => {
+    await withMockFetch({ tmapStatus: 403 }, async () => {
+      const url = transitUrl({
+        lat: 35.1374,
+        lng: 129.0632,
+        dest: '부산역',
+        mode: 'transit',
+        format: 'json',
+      });
+      const res = await worker.fetch(new Request(url), ENV_WITH_ODSAY);
+      assert.equal(res.status, 200);
+      const payload = await res.json();
+      assert.equal(payload.mode, 'transit');
+      assert.equal(payload.summary.source, 'odsay');
+      assert.equal(payload.summary.totalMinutes, 37);
+      assert.equal(payload.itinerary.length, 3);
+      assert.equal(payload.itinerary[1].label, '27번 버스');
+      assert.equal(payload.error, null);
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
 // 엔드포인트 통합 테스트 (fetch 모킹) — 기존 체크 계속
 // ---------------------------------------------------------------------------
 
@@ -1095,11 +1640,15 @@ test('GET /health', async () => {
   const payload = await res.json();
   assert.equal(payload.ok, true);
   assert.equal(payload.service, 'siri-transit-ko');
-  assert.deepEqual(payload.keys, { kakao: true, tmap: true });
+  assert.deepEqual(payload.keys, { kakao: true, tmap: true, odsay: false });
 
   const resMissing = await worker.fetch(new Request('https://worker.example/health'), {});
   const payloadMissing = await resMissing.json();
-  assert.deepEqual(payloadMissing.keys, { kakao: false, tmap: false });
+  assert.deepEqual(payloadMissing.keys, { kakao: false, tmap: false, odsay: false });
+
+  const resOdsay = await worker.fetch(new Request('https://worker.example/health'), ENV_WITH_ODSAY);
+  const payloadOdsay = await resOdsay.json();
+  assert.deepEqual(payloadOdsay.keys, { kakao: true, tmap: true, odsay: true });
 });
 
 test('알 수 없는 경로는 404', async () => {

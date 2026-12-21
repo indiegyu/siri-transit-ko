@@ -3,6 +3,9 @@
  *
  * - 장소 검색: Kakao Local 키워드 검색 API
  * - 경로 탐색: TMAP 대중교통·자동차·보행자 경로탐색 API (SK open API)
+ * - 대중교통 fallback: TMAP 대중교통 호출이 실패(일 10건 한도 초과 403/429, 장애)하거나
+ *   경로가 없으면 ODsay LAB 대중교통 길찾기(searchPubTransPathT)로 자동 재시도
+ *   (ODSAY_API_KEY가 있을 때). forceOdsay=1이면 TMAP 대중교통을 건너뛰고 ODsay만 조회.
  * - mode: auto(기본, 대중교통+택시 비교) / transit / car|taxi / walk / all
  * - 외부 런타임 의존성 없이 표준 Web Fetch API만 사용합니다.
  *
@@ -14,12 +17,18 @@
  * 환경 변수(시크릿)
  *   KAKAO_REST_API_KEY         Kakao REST API 키
  *   TMAP_APP_KEY               TMAP(openapi.sk.com) appKey
+ *   ODSAY_API_KEY              ODsay LAB API 키 (URI(Web) 플랫폼 — 등록 도메인 Referer 인증)
  */
 
 export const KAKAO_KEYWORD_URL = 'https://dapi.kakao.com/v2/local/search/keyword.json';
 export const TMAP_TRANSIT_URL = 'https://apis.openapi.sk.com/transit/routes';
 export const TMAP_CAR_URL = 'https://apis.openapi.sk.com/tmap/routes?version=1';
 export const TMAP_WALK_URL = 'https://apis.openapi.sk.com/tmap/routes/pedestrian?version=1';
+export const ODSAY_SEARCH_URL = 'https://api.odsay.com/v1/api/searchPubTransPathT';
+// ODsay LAB 애플리케이션(siritransitko)에 URI(Web) 플랫폼으로 등록한 도메인.
+// ODsay WEB 키는 요청의 Referer/Origin 이 이 도메인인지 비교해 인증하므로 서버(Worker)에서
+// 호출할 때도 이 헤더를 붙여야 한다.
+export const ODSAY_REFERER = 'https://siri-transit-ko.smpckitchen-worker.workers.dev/';
 export const SEOUL_OFFSET_MS = 9 * 60 * 60 * 1000; // Asia/Seoul (UTC+9)
 export const ARRIVAL_BUFFER_SEC = 300; // 도착 전 여유 5분
 const UPSTREAM_TIMEOUT_MS = 10000;
@@ -538,6 +547,105 @@ export function parseItinerary(first) {
 }
 
 // ---------------------------------------------------------------------------
+// ODsay 응답 파싱 (TMAP 대중교통 실패 시 fallback)
+// ---------------------------------------------------------------------------
+
+/**
+ * ODsay subPath 하나를 TMAP parseLeg과 같은 모양의 구간으로 변환.
+ * trafficType: 1=지하철, 2=버스, 3=도보. ODsay의 sectionTime은 분 단위라 초로 바꿔 맞춘다.
+ */
+export function parseOdsaySubPath(subPath) {
+  if (!subPath || typeof subPath !== 'object') return null;
+  const type = Number(subPath.trafficType);
+  const minutes = toNonNegativeNumber(subPath.sectionTime);
+  const distance = toNonNegativeNumber(subPath.distance);
+  const sectionTime = Math.round(minutes * 60);
+
+  if (type === 3) {
+    return {
+      mode: 'WALK',
+      route: '',
+      label: '도보',
+      start: '',
+      end: '',
+      sectionTime,
+      sectionMinutes: Math.round(minutes),
+      distance,
+      stationCount: 0,
+      stations: [],
+    };
+  }
+
+  const lane = Array.isArray(subPath.lane) ? subPath.lane : [];
+  let mode;
+  let route;
+  if (type === 1) {
+    mode = 'SUBWAY';
+    route = cleanName(lane[0]?.name); // 예: "부산 2호선"
+  } else if (type === 2) {
+    mode = 'BUS';
+    route = cleanName(lane[0]?.busNo); // 예: "27"
+  } else {
+    mode = 'BUS';
+    route = cleanName(lane[0]?.busNo ?? lane[0]?.name);
+  }
+
+  const stationList = Array.isArray(subPath?.passStopList?.stations)
+    ? subPath.passStopList.stations
+    : [];
+  const stations = stationList.map((s) => cleanName(s?.stationName)).filter(Boolean);
+
+  return {
+    mode,
+    route,
+    label: formatRouteLabel(mode, route),
+    start: cleanName(subPath.startName),
+    end: cleanName(subPath.endName),
+    sectionTime,
+    sectionMinutes: Math.round(minutes),
+    distance,
+    stationCount: stations.length || Math.round(toNonNegativeNumber(subPath.stationCount)),
+    stations,
+  };
+}
+
+/** ODsay searchPubTransPathT 응답의 path 하나를 parseItinerary와 같은 모양으로 */
+export function parseOdsayPath(path) {
+  if (!path || typeof path !== 'object') return null;
+  const info = path.info || {};
+  const totalMinutes = Math.round(toNonNegativeNumber(info.totalTime));
+  if (totalMinutes <= 0) return null;
+
+  const rawSubPaths = Array.isArray(path.subPath) ? path.subPath : [];
+  const legs = rawSubPaths.map(parseOdsaySubPath).filter(Boolean);
+  const transitLegs = legs.filter((leg) => isTransitMode(leg.mode)).length;
+  const infoTransitCount =
+    Math.round(toNonNegativeNumber(info.busTransitCount)) +
+    Math.round(toNonNegativeNumber(info.subwayTransitCount));
+  const transitCount = infoTransitCount || transitLegs;
+
+  return {
+    source: 'odsay',
+    totalTime: totalMinutes * 60,
+    totalMinutes: Math.max(1, totalMinutes),
+    transferCount: Math.max(0, transitCount - 1),
+    fare: toNonNegativeNumber(info.payment),
+    pathType: path.pathType ?? null,
+    legs,
+  };
+}
+
+/** ODsay 응답 JSON에서 첫 번째 경로를 itinerary로 (경로가 없으면 null) */
+export function parseOdsayResponse(data) {
+  const paths = Array.isArray(data?.result?.path) ? data.result.path : [];
+  for (const path of paths) {
+    const itinerary = parseOdsayPath(path);
+    if (itinerary) return itinerary;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
 // 시리 음성 문장 생성
 // ---------------------------------------------------------------------------
 
@@ -804,6 +912,44 @@ async function fetchTmapTransit({ startX, startY, endX, endY }, env) {
   return res.json();
 }
 
+/** ODsay 대중교통 길찾기 (GET searchPubTransPathT) — TMAP 대중교통 실패 시 fallback */
+async function fetchOdsayTransit({ startX, startY, endX, endY }, env) {
+  const url = new URL(ODSAY_SEARCH_URL);
+  url.searchParams.set('SX', String(startX));
+  url.searchParams.set('SY', String(startY));
+  url.searchParams.set('EX', String(endX));
+  url.searchParams.set('EY', String(endY));
+  url.searchParams.set('OPT', '0'); // 0: 최적 경로
+  url.searchParams.set('SearchType', '0'); // 0: 최단시간
+  url.searchParams.set('lang', '0'); // 0: 국문
+  url.searchParams.set('apiKey', env.ODSAY_API_KEY); // '+' 는 %2B 로 인코딩돼 전달된다
+
+  const res = await fetch(url.toString(), {
+    method: 'GET',
+    headers: {
+      Accept: 'application/json',
+      Referer: ODSAY_REFERER,
+      Origin: ODSAY_REFERER.replace(/\/$/, ''),
+    },
+    signal: abortTimeout(),
+  });
+  if (!res.ok) {
+    const error = new Error(`ODsay transit API HTTP ${res.status}`);
+    error.code = 'odsay_http_error';
+    error.status = res.status;
+    throw error;
+  }
+
+  const data = await res.json();
+  if (data?.error) {
+    const detail = Array.isArray(data.error) ? data.error[0]?.message : data.error?.message;
+    const error = new Error(`ODsay transit API error: ${detail || 'unknown'}`);
+    error.code = 'odsay_api_error';
+    throw error;
+  }
+  return parseOdsayResponse(data);
+}
+
 // ---------------------------------------------------------------------------
 // 핵심 처리
 // ---------------------------------------------------------------------------
@@ -854,6 +1000,7 @@ function arriveByToJson(arriveBy) {
 function buildSummaryJson(itinerary, arriveBy) {
   return {
     mode: 'transit',
+    source: itinerary.source || 'tmap',
     totalMinutes: itinerary.totalMinutes,
     totalSeconds: itinerary.totalTime,
     transferCount: itinerary.transferCount,
@@ -904,6 +1051,9 @@ export async function handleTransit(params, env, nowMs = Date.now()) {
   }
   const effectiveMode = requestedMode === 'auto' ? keywordInfo.mode ?? 'auto' : requestedMode;
   const resolvedModeName = effectiveMode === 'auto' ? 'transit+car' : effectiveMode;
+  // forceOdsay=1: TMAP 대중교통을 건너뛰고 ODsay로만 조회 (fallback 경로 검증용)
+  const forceOdsay =
+    /^(1|true|yes|y|odsay)$/i.test(cleanName(params?.forceOdsay)) && Boolean(env?.ODSAY_API_KEY);
 
   const kakaoKey = env?.KAKAO_REST_API_KEY;
   const tmapKey = env?.TMAP_APP_KEY;
@@ -992,7 +1142,7 @@ export async function handleTransit(params, env, nowMs = Date.now()) {
   const wantWalk = effectiveMode === 'walk' || effectiveMode === 'all';
 
   const [transitSettled, carSettled, walkSettled] = await Promise.allSettled([
-    wantTransit ? fetchTmapTransit(points, env) : Promise.resolve(null),
+    wantTransit && !forceOdsay ? fetchTmapTransit(points, env) : Promise.resolve(null),
     wantCar ? fetchTmapGeoRoute(TMAP_CAR_URL, points, env, 'car') : Promise.resolve(null),
     wantWalk ? fetchTmapGeoRoute(TMAP_WALK_URL, points, env, 'pedestrian') : Promise.resolve(null),
   ]);
@@ -1004,11 +1154,13 @@ export async function handleTransit(params, env, nowMs = Date.now()) {
     mode: resolvedModeName,
   };
 
-  // 대중교통 경로
+  // 대중교통 경로 (TMAP 우선 → 한도 초과·장애·경로 없음이면 ODsay 자동 fallback)
   let transitItinerary = null;
   let transitError = null;
   if (wantTransit) {
-    if (transitSettled.status === 'rejected') {
+    if (forceOdsay) {
+      // TMAP 대중교통 호출을 건너뛰고 아래 ODsay fallback으로 바로 간다
+    } else if (transitSettled.status === 'rejected') {
       console.error('TMAP transit request failed', transitSettled.reason?.message || transitSettled.reason);
       transitError = {
         code: 'tmap_error',
@@ -1023,6 +1175,19 @@ export async function handleTransit(params, env, nowMs = Date.now()) {
         };
       } else {
         transitItinerary = parseItinerary(firstItinerary);
+      }
+    }
+
+    if (!transitItinerary && env?.ODSAY_API_KEY) {
+      try {
+        const odsayItinerary = await fetchOdsayTransit(points, env);
+        if (odsayItinerary) {
+          transitItinerary = odsayItinerary;
+          transitError = null;
+          console.log('TMAP transit unavailable — served via ODsay fallback');
+        }
+      } catch (error) {
+        console.error('ODsay transit fallback failed', error?.message || error);
       }
     }
   }
@@ -1183,6 +1348,7 @@ export function paramsFromObject(obj) {
     dest: pick('dest', 'q', 'destination', 'query'),
     arriveBy: pick('arriveBy', 'arrive_by', 'arrive', 'by'),
     mode: pick('mode', 'routeMode', 'travelMode'),
+    forceOdsay: pick('forceOdsay', 'force_odsay'),
     format,
   };
 }
@@ -1271,6 +1437,7 @@ export default {
         keys: {
           kakao: Boolean(env?.KAKAO_REST_API_KEY),
           tmap: Boolean(env?.TMAP_APP_KEY),
+          odsay: Boolean(env?.ODSAY_API_KEY),
         },
       };
       return new Response(JSON.stringify(body), {

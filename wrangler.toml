@@ -1,0 +1,11 @@
+name = "siri-transit-ko"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+# 시크릿(API 키)은 저장소에 넣지 말고 다음 명령으로 등록하세요.
+#   npx wrangler secret put KAKAO_REST_API_KEY
+#   npx wrangler secret put TMAP_APP_KEY
+#
+# 로컬 개발(npm run dev)에서는 같은 이름을 .dev.vars 파일에 적습니다. (.dev.vars 는 .gitignore 처리)
+#   KAKAO_REST_API_KEY=...
+#   TMAP_APP_KEY=...

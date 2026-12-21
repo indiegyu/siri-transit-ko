@@ -1,0 +1,988 @@
+/**
+ * siri-transit-ko — iOS 시리(단축어)용 한국어 대중교통 길안내 Cloudflare Worker
+ *
+ * - 장소 검색: Kakao Local 키워드 검색 API
+ * - 경로 탐색: TMAP 대중교통 경로탐색 API (SK open API)
+ * - 외부 런타임 의존성 없이 표준 Web Fetch API만 사용합니다.
+ *
+ * 엔드포인트
+ *   GET  /                     쿼리스트링으로 요청
+ *   POST / (또는 /route)       JSON 또는 application/x-www-form-urlencoded 본문으로 요청
+ *   GET  /health               헬스체크
+ *
+ * 환경 변수(시크릿)
+ *   KAKAO_REST_API_KEY         Kakao REST API 키
+ *   TMAP_APP_KEY               TMAP(openapi.sk.com) appKey
+ */
+
+export const KAKAO_KEYWORD_URL = 'https://dapi.kakao.com/v2/local/search/keyword.json';
+export const TMAP_TRANSIT_URL = 'https://apis.openapi.sk.com/transit/routes';
+export const SEOUL_OFFSET_MS = 9 * 60 * 60 * 1000; // Asia/Seoul (UTC+9)
+export const ARRIVAL_BUFFER_SEC = 300; // 도착 전 여유 5분
+const UPSTREAM_TIMEOUT_MS = 10000;
+
+const CORS_HEADERS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type',
+};
+
+// ---------------------------------------------------------------------------
+// 한국어 조사 / 숫자 유틸
+// ---------------------------------------------------------------------------
+
+const DIGIT_BATCHIM = new Set(['0', '1', '3', '6', '7', '8']); // 영,일,삼,육,칠,팔
+
+/** 마지막 글자에 받침이 있는지 (조사 선택용) */
+export function hasBatchim(word) {
+  const cleaned = String(word ?? '')
+    .trim()
+    .replace(/[\s)\]}>"'’”.,!?…~]+$/u, '');
+  const chars = Array.from(cleaned);
+  const last = chars[chars.length - 1];
+  if (!last) return false;
+  const code = last.codePointAt(0);
+  if (code >= 0xac00 && code <= 0xd7a3) return (code - 0xac00) % 28 !== 0;
+  if (/[0-9]/.test(last)) return DIGIT_BATCHIM.has(last);
+  return false;
+}
+
+/** 받침 유무에 맞춰 조사를 붙입니다. attachJosa('27번 버스', '을', '를') -> '27번 버스를' */
+export function attachJosa(word, afterConsonant, afterVowel) {
+  return `${word}${hasBatchim(word) ? afterConsonant : afterVowel}`;
+}
+
+function formatWon(amount) {
+  return String(Math.round(amount)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+// ---------------------------------------------------------------------------
+// 한국어 시각 표현 파싱
+// ---------------------------------------------------------------------------
+
+const PERIOD_AM = /(오전|아침|새벽)/;
+const PERIOD_PM = /(오후|점심|낮|저녁|밤)/;
+
+const NATIVE_HOURS = {
+  한: 1,
+  두: 2,
+  세: 3,
+  네: 4,
+  다섯: 5,
+  여섯: 6,
+  일곱: 7,
+  여덟: 8,
+  아홉: 9,
+  열: 10,
+  열한: 11,
+  열두: 12,
+};
+
+function isValidClock(hours, minutes) {
+  return (
+    Number.isInteger(hours) &&
+    Number.isInteger(minutes) &&
+    hours >= 0 &&
+    hours <= 24 &&
+    minutes >= 0 &&
+    minutes <= 59
+  );
+}
+
+function applyPeriod(hours, minutes, period) {
+  if (!isValidClock(hours, minutes)) return null;
+  let h = hours === 24 ? 0 : hours;
+  if (period === 'am') {
+    if (h === 12) h = 0;
+    else if (h > 12) return null;
+  } else if (period === 'pm') {
+    if (h < 12) h += 12;
+  }
+  return { hours: h, minutes, explicitPeriod: period !== null };
+}
+
+/**
+ * "14:30", "오후 3시", "3시 반", "15시 20분", "저녁 7시 30분", "세 시 반" 같은 표현을
+ * { hours(0~23), minutes, explicitPeriod } 로 변환합니다. 알아듣지 못하면 null.
+ */
+export function parseTimeExpression(input) {
+  if (input === null || input === undefined) return null;
+  const original = String(input).trim();
+  if (!original) return null;
+  const text = original.replace(/\s+/g, ' ');
+
+  if (/정오/.test(text)) return { hours: 12, minutes: 0, explicitPeriod: true };
+  if (/자정/.test(text)) return { hours: 0, minutes: 0, explicitPeriod: true };
+
+  let period = null;
+  if (PERIOD_AM.test(text)) period = 'am';
+  else if (PERIOD_PM.test(text)) period = 'pm';
+
+  // 1) 14:30 / 14：30 / 9:05
+  let match = text.match(/(\d{1,2})\s*[:：]\s*(\d{1,2})/);
+  if (match) {
+    return applyPeriod(Number(match[1]), Number(match[2]), period);
+  }
+
+  // 2) 15시 20분 / 3시 반 / 오후 3시 / 15시
+  match = text.match(/(\d{1,2})\s*시\s*(?:(\d{1,2})\s*분|(반))?/);
+  if (match) {
+    const hours = Number(match[1]);
+    let minutes = 0;
+    if (match[2] !== undefined) minutes = Number(match[2]);
+    else if (match[3] === '반') minutes = 30;
+    return applyPeriod(hours, minutes, period);
+  }
+
+  // 3) 세 시 반 / 열한 시 / 오전 아홉 시 (고유어 시간)
+  match = text.match(/(열한|열두|열|한|두|세|네|다섯|여섯|일곱|여덟|아홉)\s*시\s*(?:(\d{1,2})\s*분|(반))?/);
+  if (match) {
+    const hours = NATIVE_HOURS[match[1]];
+    let minutes = 0;
+    if (match[2] !== undefined) minutes = Number(match[2]);
+    else if (match[3] === '반') minutes = 30;
+    return applyPeriod(hours, minutes, period);
+  }
+
+  return null;
+}
+
+function kstParts(ms) {
+  const d = new Date(ms + SEOUL_OFFSET_MS);
+  return {
+    year: d.getUTCFullYear(),
+    month: d.getUTCMonth(),
+    date: d.getUTCDate(),
+    hours: d.getUTCHours(),
+    minutes: d.getUTCMinutes(),
+  };
+}
+
+function kstEpochMs(year, month, date, hours, minutes) {
+  return Date.UTC(year, month, date, hours, minutes, 0, 0) - SEOUL_OFFSET_MS;
+}
+
+/** epoch(ms) -> "YYYY-MM-DDTHH:MM:SS+09:00" */
+export function toSeoulIso(ms) {
+  const d = new Date(ms + SEOUL_OFFSET_MS);
+  const pad = (n) => String(n).padStart(2, '0');
+  return (
+    `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}` +
+    `T${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}+09:00`
+  );
+}
+
+/** epoch(ms) -> 시리가 읽기 좋은 "오후 3시 40분" 형태 (Asia/Seoul) */
+export function formatKoreanTime(ms) {
+  const d = new Date(ms + SEOUL_OFFSET_MS);
+  const h = d.getUTCHours();
+  const m = d.getUTCMinutes();
+  const period = h < 12 ? '오전' : '오후';
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  return m === 0 ? `${period} ${h12}시` : `${period} ${h12}시 ${m}분`;
+}
+
+/**
+ * arriveBy(도착 희망 시각)와 총 소요시간으로 권장 출발 시각을 계산합니다.
+ * - 기준 시간대: Asia/Seoul (UTC+9)
+ * - 권장 출발 시각 = 목표 도착 시각 - 총 소요시간 - 여유 5분
+ * - 오전/오후를 말하지 않은 1~11시는 오늘 안에서 지금 이후 가장 가까운 시각으로 해석
+ */
+export function computeArriveBy(arriveBy, totalTimeSec, nowMs = Date.now()) {
+  const requested = String(arriveBy ?? '').trim();
+  const parsed = parseTimeExpression(requested);
+  if (!parsed) return { ok: false, requested, reason: 'unparsed' };
+
+  const now = kstParts(nowMs);
+  let targetMs;
+  if (parsed.explicitPeriod || parsed.hours >= 12) {
+    targetMs = kstEpochMs(now.year, now.month, now.date, parsed.hours, parsed.minutes);
+  } else {
+    const candidates = [parsed.hours, parsed.hours + 12].map((h) =>
+      kstEpochMs(now.year, now.month, now.date, h, parsed.minutes),
+    );
+    targetMs = candidates.find((t) => t > nowMs) ?? candidates[candidates.length - 1];
+  }
+
+  const totalMs = Math.max(0, Number(totalTimeSec) || 0) * 1000;
+  const bufferMs = ARRIVAL_BUFFER_SEC * 1000;
+  const recommendedDepartureMs = targetMs - totalMs - bufferMs;
+  const expectedArrivalMs = recommendedDepartureMs + totalMs;
+  const arrivalIfNowMs = nowMs + totalMs;
+  const minutesUntilDeparture = Math.round((recommendedDepartureMs - nowMs) / 60000);
+  const isLate = recommendedDepartureMs <= nowMs;
+
+  return {
+    ok: true,
+    requested,
+    parsed,
+    targetMs,
+    recommendedDepartureMs,
+    expectedArrivalMs,
+    arrivalIfNowMs,
+    minutesUntilDeparture,
+    isLate,
+  };
+}
+
+/** arriveBy 계산 결과를 시리 문장으로 */
+export function buildArriveBySentence(arriveBy) {
+  if (!arriveBy) return '';
+  if (!arriveBy.ok) {
+    return '도착 희망 시각은 알아듣지 못했습니다. "오후 3시"나 "15시 20분"처럼 말해보세요.';
+  }
+  if (arriveBy.isLate) {
+    const lateByMs = arriveBy.arrivalIfNowMs - arriveBy.targetMs;
+    if (lateByMs > 30000) {
+      const lateMinutes = Math.ceil(lateByMs / 60000);
+      return (
+        `지금 바로 출발하셔야 합니다. 지금 출발하면 ${formatKoreanTime(arriveBy.arrivalIfNowMs)}쯤 도착해서 ` +
+        `${formatKoreanTime(arriveBy.targetMs)}보다 약 ${lateMinutes}분 늦습니다.`
+      );
+    }
+    return `지금 바로 출발하세요. 지금 출발하면 ${formatKoreanTime(arriveBy.arrivalIfNowMs)}쯤 도착합니다.`;
+  }
+  const waitMinutes = Math.max(1, Math.round(arriveBy.minutesUntilDeparture));
+  return (
+    `${waitMinutes}분 뒤인 ${formatKoreanTime(arriveBy.recommendedDepartureMs)}까지 출발하시면 ` +
+    `${formatKoreanTime(arriveBy.expectedArrivalMs)}쯤 도착합니다.`
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 출발지 표현 (현재 위치 vs 특정 장소)
+// ---------------------------------------------------------------------------
+
+const CURRENT_LOCATION_PHRASES = new Set([
+  '',
+  '현재위치',
+  '현위치',
+  '내위치',
+  '지금위치',
+  '현재',
+  '지금',
+  '여기',
+  '여기서',
+  '이곳',
+  '이곳에서',
+  '현재장소',
+  '내가있는곳',
+  '내가있는위치',
+  '지금있는곳',
+  '지금있는위치',
+  '현재있는곳',
+  '현재있는위치',
+  '출발',
+  '출발지',
+  'here',
+  'currentlocation',
+  'mylocation',
+  'now',
+]);
+
+/** origin 값이 비어 있거나 "현재 위치", "내 위치", "지금 위치", "여기" 같은 표현인지 */
+export function isCurrentLocationPhrase(value) {
+  if (value === null || value === undefined) return true;
+  const normalized = String(value)
+    .toLowerCase()
+    .replace(/[\s,.!?~'"`()[\]{}:;\-]/g, '')
+    .replace(/(에서|부터|출발)$/u, '');
+  return CURRENT_LOCATION_PHRASES.has(normalized);
+}
+
+// ---------------------------------------------------------------------------
+// TMAP 응답 파싱
+// ---------------------------------------------------------------------------
+
+const TRANSIT_MODES = new Set(['BUS', 'SUBWAY', 'EXPRESSBUS', 'TRAIN', 'AIRPLANE', 'FERRY']);
+
+const MODE_FALLBACK_LABEL = {
+  WALK: '도보',
+  BUS: '버스',
+  SUBWAY: '지하철',
+  EXPRESSBUS: '고속버스',
+  TRAIN: '기차',
+  AIRPLANE: '비행기',
+  FERRY: '여객선',
+};
+
+export function isTransitMode(mode) {
+  return TRANSIT_MODES.has(String(mode ?? '').toUpperCase());
+}
+
+function toNonNegativeNumber(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function cleanName(value) {
+  return String(value ?? '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** TMAP leg.route ("간선:27", "2호선" 등)을 시리에 읽기 좋은 이름으로 */
+export function formatRouteLabel(mode, routeRaw) {
+  const m = String(mode ?? '').toUpperCase();
+  const raw = String(routeRaw ?? '').trim();
+  const base = raw.includes(':') ? raw.split(':').pop().trim() : raw;
+
+  switch (m) {
+    case 'BUS':
+    case 'EXPRESSBUS': {
+      if (!base) return m === 'EXPRESSBUS' ? '고속버스' : '버스';
+      if (/버스/.test(base)) return base;
+      if (/\d$/.test(base)) return `${base}번 버스`;
+      return `${base} 버스`;
+    }
+    case 'SUBWAY': {
+      if (!base) return '지하철';
+      if (/호선/.test(base)) return `지하철 ${base.replace(/^부산\s*/, '')}`;
+      if (/(전철|철도)$/.test(base)) return base;
+      if (/선$/.test(base)) return base;
+      return `지하철 ${base}`;
+    }
+    case 'TRAIN': {
+      if (!base) return '기차';
+      return /(기차|KTX|SRT|무궁화|ITX|새마을|누리로)/i.test(base) ? base : `기차 ${base}`;
+    }
+    case 'AIRPLANE':
+      return '비행기';
+    case 'FERRY':
+      return '여객선';
+    default:
+      return base || MODE_FALLBACK_LABEL[m] || '대중교통';
+  }
+}
+
+/** TMAP itineraries[0].legs 의 한 구간을 정리 */
+export function parseLeg(leg) {
+  const mode = String(leg?.mode ?? 'WALK').toUpperCase();
+  const sectionTime = toNonNegativeNumber(leg?.sectionTime);
+  const distance = toNonNegativeNumber(leg?.distance);
+  const start = cleanName(leg?.start?.name);
+  const end = cleanName(leg?.end?.name);
+
+  const stationList = Array.isArray(leg?.passStopList?.stationList)
+    ? leg.passStopList.stationList
+    : Array.isArray(leg?.passStopList?.stations)
+      ? leg.passStopList.stations
+      : [];
+  const stations = stationList.map((s) => cleanName(s?.stationName)).filter(Boolean);
+
+  const route = cleanName(leg?.route ?? (Array.isArray(leg?.lane) ? leg.lane[0]?.route : ''));
+  const laneRoutes = Array.isArray(leg?.lane)
+    ? leg.lane.map((l) => cleanName(l?.route)).filter(Boolean)
+    : [];
+
+  return {
+    mode,
+    route,
+    label: formatRouteLabel(mode, route),
+    start,
+    end,
+    sectionTime,
+    sectionMinutes: Math.round(sectionTime / 60),
+    distance,
+    stationCount: stations.length,
+    stations,
+    ...(laneRoutes.length > 1 ? { laneRoutes } : {}),
+  };
+}
+
+/** TMAP itineraries[0] 을 요약/구간 목록으로 파싱 */
+export function parseItinerary(first) {
+  if (!first || typeof first !== 'object') return null;
+  const rawLegs = Array.isArray(first.legs) ? first.legs : [];
+  const legs = rawLegs.map(parseLeg);
+  const totalTime = toNonNegativeNumber(first.totalTime);
+  const transitCount = legs.filter((l) => isTransitMode(l.mode)).length;
+  const transferRaw = Number(first.transferCount);
+  const transferCount =
+    Number.isFinite(transferRaw) && transferRaw >= 0
+      ? Math.round(transferRaw)
+      : Math.max(0, transitCount - 1);
+  const fare = toNonNegativeNumber(first?.fare?.regular?.totalFare);
+
+  return {
+    totalTime,
+    totalMinutes: Math.max(1, Math.round(totalTime / 60)),
+    transferCount,
+    fare,
+    pathType: first.pathType ?? null,
+    legs,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 시리 음성 문장 생성
+// ---------------------------------------------------------------------------
+
+/** 대중교통 구간을 "A에서 27번 버스를 타고 B에서 내려 지하철 2호선으로 갈아타고 C에서 내립니다." 로 */
+export function buildLegsSentence(legs) {
+  const transitIdx = [];
+  legs.forEach((leg, i) => {
+    if (isTransitMode(leg.mode)) transitIdx.push(i);
+  });
+  if (transitIdx.length === 0) return '';
+
+  const firstIdx = transitIdx[0];
+  const lastIdx = transitIdx[transitIdx.length - 1];
+  const transitLegs = transitIdx.map((i) => legs[i]);
+  const sentences = [];
+
+  // 출발 -> 첫 정류장/역 도보 (1분 이상일 때만)
+  const leadWalkSec = legs.slice(0, firstIdx).reduce((sum, leg) => sum + (leg.sectionTime || 0), 0);
+  if (leadWalkSec >= 60) {
+    const minutes = Math.max(1, Math.round(leadWalkSec / 60));
+    const stopName = transitLegs[0].start;
+    sentences.push(
+      stopName
+        ? `먼저 ${stopName}까지 도보로 약 ${minutes}분 걸립니다.`
+        : `먼저 도보로 약 ${minutes}분 걸어 갑니다.`,
+    );
+  }
+
+  // 대중교통 연결 문장
+  const chain = [];
+  transitLegs.forEach((leg, idx) => {
+    const label = leg.label || MODE_FALLBACK_LABEL[leg.mode] || '대중교통';
+    if (idx === 0) {
+      chain.push(
+        leg.start
+          ? `${leg.start}에서 ${attachJosa(label, '을', '를')} 타고`
+          : `${attachJosa(label, '을', '를')} 타고`,
+      );
+    } else {
+      const prevEnd = transitLegs[idx - 1].end;
+      const board = leg.start && leg.start !== prevEnd ? `${leg.start}에서 ` : '';
+      const transfer = `${attachJosa(label, '으로', '로')} 갈아타고`;
+      chain.push(prevEnd ? `${prevEnd}에서 내려 ${board}${transfer}` : `${board}${transfer}`);
+    }
+  });
+  const finalEnd = transitLegs[transitLegs.length - 1].end;
+  chain.push(finalEnd ? `${finalEnd}에서 내립니다.` : '목적지 근처에서 내립니다.');
+  sentences.push(chain.join(' '));
+
+  // 마지막 정류장/역 -> 목적지 도보 (1분 이상일 때만)
+  const tailWalkSec = legs.slice(lastIdx + 1).reduce((sum, leg) => sum + (leg.sectionTime || 0), 0);
+  if (tailWalkSec >= 60) {
+    const minutes = Math.max(1, Math.round(tailWalkSec / 60));
+    sentences.push(`내려서 목적지까지 도보로 약 ${minutes}분 걸립니다.`);
+  }
+
+  return sentences.join(' ');
+}
+
+/**
+ * 최종 시리 안내 문장
+ * @param {{origin?: {name?: string, specified?: boolean}|null, destination: {name: string}, itinerary: object, arriveBy?: object|null}} args
+ */
+export function buildSpeech({ origin, destination, itinerary, arriveBy = null }) {
+  const destName = destination?.name || '목적지';
+  const hasTransit = itinerary.legs.some((leg) => isTransitMode(leg.mode));
+  const originName = origin?.specified ? origin.name : '';
+  const sentences = [];
+
+  const fromPart = originName ? `${originName}에서 ` : '';
+  const modeWord = hasTransit ? '대중교통으로' : '도보로';
+  sentences.push(`${fromPart}${destName}까지 ${modeWord} 약 ${itinerary.totalMinutes}분 걸립니다.`);
+
+  if (hasTransit) {
+    const farePart = itinerary.fare > 0 ? `요금은 ${formatWon(itinerary.fare)}원입니다.` : '';
+    if (itinerary.transferCount > 0) {
+      const transferPart = `환승은 ${itinerary.transferCount}회`;
+      sentences.push(farePart ? `${transferPart}, ${farePart}` : `${transferPart}입니다.`);
+    } else if (farePart) {
+      sentences.push(`환승 없이 ${farePart}`);
+    }
+  }
+
+  const legsSentence = buildLegsSentence(itinerary.legs);
+  if (legsSentence) sentences.push(legsSentence);
+
+  if (arriveBy) sentences.push(buildArriveBySentence(arriveBy));
+
+  return sentences.join(' ');
+}
+
+// ---------------------------------------------------------------------------
+// 외부 API 호출
+// ---------------------------------------------------------------------------
+
+function abortTimeout() {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return AbortSignal.timeout(UPSTREAM_TIMEOUT_MS);
+  }
+  return undefined;
+}
+
+/** Kakao Local 키워드 검색 */
+async function kakaoKeywordSearch(query, env, proximity) {
+  const url = new URL(KAKAO_KEYWORD_URL);
+  url.searchParams.set('query', query);
+  url.searchParams.set('size', '5');
+  if (proximity && Number.isFinite(proximity.x) && Number.isFinite(proximity.y)) {
+    url.searchParams.set('x', String(proximity.x));
+    url.searchParams.set('y', String(proximity.y));
+  }
+
+  const res = await fetch(url.toString(), {
+    method: 'GET',
+    headers: { Authorization: `KakaoAK ${env.KAKAO_REST_API_KEY}` },
+    signal: abortTimeout(),
+  });
+  if (!res.ok) {
+    const error = new Error(`Kakao Local API HTTP ${res.status}`);
+    error.code = 'kakao_http_error';
+    error.status = res.status;
+    throw error;
+  }
+
+  const data = await res.json();
+  const docs = Array.isArray(data?.documents) ? data.documents : [];
+  if (docs.length === 0) return null;
+  const doc = docs[0];
+  const lat = Number(doc.y);
+  const lng = Number(doc.x);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+
+  return {
+    name: cleanName(doc.place_name) || query,
+    lat,
+    lng,
+    address: cleanName(doc.road_address_name || doc.address_name),
+  };
+}
+
+/** 검색 실패 시 끝에 붙은 말버릇("까지", "에서" 등)을 떼고 한 번 더 시도 */
+async function findPlace(query, env, proximity) {
+  const original = cleanName(query);
+  const first = await kakaoKeywordSearch(original, env, proximity);
+  if (first) return first;
+
+  const trimmed = original.replace(/\s*(까지요|까지|에서|부터|으로|로)$/u, '').trim();
+  if (trimmed && trimmed !== original) {
+    return kakaoKeywordSearch(trimmed, env, proximity);
+  }
+  return null;
+}
+
+/** TMAP 대중교통 경로탐색 (POST /transit/routes) */
+async function fetchTmapTransit({ startX, startY, endX, endY }, env) {
+  const res = await fetch(TMAP_TRANSIT_URL, {
+    method: 'POST',
+    headers: {
+      appKey: env.TMAP_APP_KEY,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify({
+      startX: String(startX),
+      startY: String(startY),
+      endX: String(endX),
+      endY: String(endY),
+      count: 1,
+      lang: 0,
+      format: 'json',
+    }),
+    signal: abortTimeout(),
+  });
+  if (!res.ok) {
+    const error = new Error(`TMAP transit API HTTP ${res.status}`);
+    error.code = 'tmap_http_error';
+    error.status = res.status;
+    throw error;
+  }
+  return res.json();
+}
+
+// ---------------------------------------------------------------------------
+// 핵심 처리
+// ---------------------------------------------------------------------------
+
+function publicOrigin(origin) {
+  if (!origin) return null;
+  return { name: origin.name ?? null, lat: origin.lat, lng: origin.lng, source: origin.source };
+}
+
+function publicDestination(destination) {
+  if (!destination) return null;
+  return { name: destination.name, lat: destination.lat, lng: destination.lng };
+}
+
+function errorResult(code, speech, extra = {}) {
+  return {
+    ok: false,
+    code,
+    speech,
+    origin: extra.origin ?? null,
+    destination: extra.destination ?? null,
+    summary: null,
+    itinerary: null,
+    error: null,
+  };
+}
+
+function buildSummaryJson(itinerary, arriveBy) {
+  const summary = {
+    totalMinutes: itinerary.totalMinutes,
+    totalSeconds: itinerary.totalTime,
+    transferCount: itinerary.transferCount,
+    fare: itinerary.fare,
+    pathType: itinerary.pathType,
+    arriveBy: null,
+  };
+  if (!arriveBy) return summary;
+
+  if (!arriveBy.ok) {
+    summary.arriveBy = { requested: arriveBy.requested, parsed: false, reason: arriveBy.reason };
+    return summary;
+  }
+
+  summary.arriveBy = {
+    requested: arriveBy.requested,
+    parsed: true,
+    targetTime: toSeoulIso(arriveBy.targetMs),
+    recommendedDeparture: toSeoulIso(arriveBy.recommendedDepartureMs),
+    expectedArrival: toSeoulIso(arriveBy.expectedArrivalMs),
+    arrivalIfDepartNow: toSeoulIso(arriveBy.arrivalIfNowMs),
+    minutesUntilDeparture: arriveBy.minutesUntilDeparture,
+    isLate: arriveBy.isLate,
+  };
+  return summary;
+}
+
+/**
+ * 대중교통 안내 한 건 처리.
+ * @param {object} params { lat, lng, origin, dest, arriveBy, format }
+ * @param {object} env    { KAKAO_REST_API_KEY, TMAP_APP_KEY }
+ * @returns 결과 객체 { ok, code, speech, origin, destination, summary, itinerary }
+ */
+export async function handleTransit(params, env, nowMs = Date.now()) {
+  const destQuery = cleanName(params?.dest);
+  if (!destQuery) {
+    return errorResult(
+      'missing_destination',
+      '어디로 가는지 목적지를 말해주세요. 예를 들어 "부산역까지"처럼 말하면 됩니다.',
+    );
+  }
+
+  const kakaoKey = env?.KAKAO_REST_API_KEY;
+  const tmapKey = env?.TMAP_APP_KEY;
+  if (!kakaoKey || !tmapKey) {
+    return errorResult(
+      'missing_api_key',
+      '교통 안내 서버에 API 키가 설정되지 않았습니다. KAKAO_REST_API_KEY와 TMAP_APP_KEY를 등록해주세요.',
+    );
+  }
+
+  const originPhrase = cleanName(params?.origin);
+  const useCurrentOrigin = isCurrentLocationPhrase(originPhrase);
+  const hasCurrentCoords =
+    Number.isFinite(params?.lat) &&
+    Number.isFinite(params?.lng) &&
+    Math.abs(params.lat) <= 90 &&
+    Math.abs(params.lng) <= 180;
+
+  // 1) 출발지 결정
+  let origin;
+  if (useCurrentOrigin) {
+    if (!hasCurrentCoords) {
+      return errorResult(
+        'missing_location',
+        '현재 위치를 알 수 없습니다. 아이폰 단축어에서 현재 위치의 위도와 경도를 함께 보내주세요.',
+      );
+    }
+    origin = { name: null, lat: params.lat, lng: params.lng, source: 'current' };
+  } else {
+    try {
+      const found = await findPlace(
+        originPhrase,
+        env,
+        hasCurrentCoords ? { x: params.lng, y: params.lat } : null,
+      );
+      if (!found) {
+        return errorResult(
+          'origin_not_found',
+          `출발지 ${attachJosa(`"${originPhrase}"`, '을', '를')} 찾지 못했습니다. 다른 이름으로 다시 말해보세요.`,
+        );
+      }
+      origin = { name: found.name, lat: found.lat, lng: found.lng, source: 'search' };
+    } catch (error) {
+      console.error('origin search failed', error?.message || error);
+      return errorResult(
+        'origin_search_failed',
+        `출발지 "${originPhrase}" 검색에 실패했습니다. 잠시 후 다시 시도해주세요.`,
+      );
+    }
+  }
+
+  // 2) 목적지 검색 (출발지 좌표 기준 가까운 후보 우선)
+  let destination;
+  try {
+    const found = await findPlace(destQuery, env, { x: origin.lng, y: origin.lat });
+    if (!found) {
+      return errorResult(
+        'destination_not_found',
+        `목적지 ${attachJosa(`"${destQuery}"`, '을', '를')} 찾지 못했습니다. 다른 이름으로 다시 말해보세요.`,
+        { origin: publicOrigin(origin) },
+      );
+    }
+    destination = { name: found.name, lat: found.lat, lng: found.lng };
+  } catch (error) {
+    console.error('destination search failed', error?.message || error);
+    return errorResult(
+      'destination_search_failed',
+      `목적지 "${destQuery}" 검색에 실패했습니다. 잠시 후 다시 시도해주세요.`,
+      { origin: publicOrigin(origin) },
+    );
+  }
+
+  // 3) TMAP 대중교통 경로조회
+  let tmapResponse;
+  try {
+    tmapResponse = await fetchTmapTransit(
+      {
+        startX: origin.lng,
+        startY: origin.lat,
+        endX: destination.lng,
+        endY: destination.lat,
+      },
+      env,
+    );
+  } catch (error) {
+    console.error('TMAP request failed', error?.message || error);
+    return errorResult(
+      'tmap_error',
+      '대중교통 경로를 불러오지 못했습니다. 잠시 후 다시 시도해주세요.',
+      { origin: publicOrigin(origin), destination: publicDestination(destination) },
+    );
+  }
+
+  const firstItinerary = tmapResponse?.metaData?.plan?.itineraries?.[0];
+  if (!firstItinerary) {
+    return errorResult(
+      'route_not_found',
+      `${destination.name}까지 가는 대중교통 경로를 찾지 못했습니다. 가까운 역이나 정류장 이름으로 다시 말해보세요.`,
+      { origin: publicOrigin(origin), destination: publicDestination(destination) },
+    );
+  }
+
+  // 4) 응답 파싱 + 도착 희망 시각 계산 + 시리 문장 생성
+  const itinerary = parseItinerary(firstItinerary);
+  const arriveByRaw = cleanName(params?.arriveBy);
+  const arriveByResult = arriveByRaw
+    ? computeArriveBy(arriveByRaw, itinerary.totalTime, nowMs)
+    : null;
+
+  const speech = buildSpeech({
+    origin: { name: origin.name || originPhrase, specified: origin.source === 'search' },
+    destination,
+    itinerary,
+    arriveBy: arriveByResult,
+  });
+
+  return {
+    ok: true,
+    code: null,
+    speech,
+    origin: {
+      ...publicOrigin(origin),
+      specified: origin.source === 'search',
+    },
+    destination: publicDestination(destination),
+    summary: buildSummaryJson(itinerary, arriveByResult),
+    itinerary: itinerary.legs,
+    error: null,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// HTTP 레이어
+// ---------------------------------------------------------------------------
+
+function parseCoordinate(value) {
+  if (value === null || value === undefined) return null;
+  const s = String(value).trim();
+  if (!s) return null;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : null;
+}
+
+export function paramsFromObject(obj) {
+  const pick = (...keys) => {
+    for (const key of keys) {
+      const value = obj?.[key];
+      if (value === undefined || value === null) continue;
+      const s = String(value).trim();
+      if (s) return s;
+    }
+    return '';
+  };
+
+  const lat = parseCoordinate(pick('lat', 'startY', 'latitude'));
+  const lng = parseCoordinate(pick('lng', 'startX', 'longitude'));
+  const format = pick('format').toLowerCase() === 'json' ? 'json' : 'text';
+
+  return {
+    lat,
+    lng,
+    origin: pick('origin', 'from'),
+    dest: pick('dest', 'q', 'destination', 'query'),
+    arriveBy: pick('arriveBy', 'arrive_by', 'arrive', 'by'),
+    format,
+  };
+}
+
+async function readParams(request, url) {
+  const fromQuery = Object.fromEntries(url.searchParams.entries());
+  if (request.method === 'GET' || request.method === 'HEAD') {
+    return { params: paramsFromObject(fromQuery), parseError: null };
+  }
+
+  let bodyParams = {};
+  const contentType = (request.headers.get('content-type') || '').toLowerCase();
+  const rawText = await request.text();
+
+  if (rawText.trim()) {
+    if (contentType.includes('application/json') || rawText.trim().startsWith('{')) {
+      let parsed;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        return { params: null, parseError: 'JSON 본문을 읽을 수 없습니다. 형식을 확인해주세요.' };
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { params: null, parseError: 'JSON 본문은 객체 형식이어야 합니다.' };
+      }
+      bodyParams = parsed;
+    } else {
+      bodyParams = Object.fromEntries(new URLSearchParams(rawText).entries());
+    }
+  }
+
+  const cleanBody = Object.fromEntries(
+    Object.entries(bodyParams).filter(
+      ([, value]) => value !== undefined && value !== null && String(value).trim() !== '',
+    ),
+  );
+  return { params: paramsFromObject({ ...fromQuery, ...cleanBody }), parseError: null };
+}
+
+function renderResponse(result, format) {
+  if (format === 'json') {
+    const payload = {
+      speech: result.speech,
+      origin: result.origin ?? null,
+      destination: result.destination ?? null,
+      summary: result.summary ?? null,
+      itinerary: result.itinerary ?? null,
+      error: result.ok ? null : { code: result.code, message: result.speech },
+    };
+    return new Response(JSON.stringify(payload, null, 2), {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        ...CORS_HEADERS,
+      },
+    });
+  }
+  return new Response(result.speech, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Cache-Control': 'no-store',
+      ...CORS_HEADERS,
+    },
+  });
+}
+
+export default {
+  async fetch(request, env = {}) {
+    const url = new URL(request.url);
+    const method = request.method.toUpperCase();
+
+    if (method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    if (url.pathname === '/health' && (method === 'GET' || method === 'HEAD')) {
+      const body = {
+        ok: true,
+        service: 'siri-transit-ko',
+        time: new Date().toISOString(),
+        keys: {
+          kakao: Boolean(env?.KAKAO_REST_API_KEY),
+          tmap: Boolean(env?.TMAP_APP_KEY),
+        },
+      };
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+          ...CORS_HEADERS,
+        },
+      });
+    }
+
+    const isTransitPath = url.pathname === '/' || url.pathname === '/route' || url.pathname === '/route/';
+    if (!isTransitPath) {
+      return new Response(
+        JSON.stringify({ error: 'not_found', message: 'GET /, POST /, GET /health 를 사용하세요.' }),
+        {
+          status: 404,
+          headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS },
+        },
+      );
+    }
+
+    if (method !== 'GET' && method !== 'POST') {
+      return new Response('허용되지 않는 메서드입니다. GET 또는 POST를 사용하세요.', {
+        status: 405,
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          Allow: 'GET, POST, OPTIONS',
+          ...CORS_HEADERS,
+        },
+      });
+    }
+
+    const queryFormat =
+      (url.searchParams.get('format') || '').trim().toLowerCase() === 'json' ? 'json' : 'text';
+
+    try {
+      const { params, parseError } = await readParams(request, url);
+      if (parseError) {
+        return renderResponse(errorResult('bad_request', parseError), queryFormat);
+      }
+      const result = await handleTransit(params, env);
+      return renderResponse(result, params.format);
+    } catch (error) {
+      console.error('unhandled error', error);
+      const message = '교통 안내를 처리하지 못했습니다. 잠시 후 다시 시도해주세요.';
+      if (queryFormat === 'json') {
+        return new Response(
+          JSON.stringify({
+            speech: message,
+            origin: null,
+            destination: null,
+            summary: null,
+            itinerary: null,
+            error: { code: 'internal_error', message },
+          }),
+          {
+            status: 500,
+            headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS },
+          },
+        );
+      }
+      return new Response(message, {
+        status: 500,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8', ...CORS_HEADERS },
+      });
+    }
+  },
+};

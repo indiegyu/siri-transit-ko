@@ -2,7 +2,8 @@
  * siri-transit-ko — iOS 시리(단축어)용 한국어 대중교통 길안내 Cloudflare Worker
  *
  * - 장소 검색: Kakao Local 키워드 검색 API
- * - 경로 탐색: TMAP 대중교통 경로탐색 API (SK open API)
+ * - 경로 탐색: TMAP 대중교통·자동차·보행자 경로탐색 API (SK open API)
+ * - mode: auto(기본, 대중교통+택시 비교) / transit / car|taxi / walk / all
  * - 외부 런타임 의존성 없이 표준 Web Fetch API만 사용합니다.
  *
  * 엔드포인트
@@ -17,6 +18,8 @@
 
 export const KAKAO_KEYWORD_URL = 'https://dapi.kakao.com/v2/local/search/keyword.json';
 export const TMAP_TRANSIT_URL = 'https://apis.openapi.sk.com/transit/routes';
+export const TMAP_CAR_URL = 'https://apis.openapi.sk.com/tmap/routes?version=1';
+export const TMAP_WALK_URL = 'https://apis.openapi.sk.com/tmap/routes/pedestrian?version=1';
 export const SEOUL_OFFSET_MS = 9 * 60 * 60 * 1000; // Asia/Seoul (UTC+9)
 export const ARRIVAL_BUFFER_SEC = 300; // 도착 전 여유 5분
 const UPSTREAM_TIMEOUT_MS = 10000;
@@ -291,6 +294,83 @@ export function isCurrentLocationPhrase(value) {
 }
 
 // ---------------------------------------------------------------------------
+// 이동 수단(mode) 파라미터 · 목적지 키워드 자동 감지
+// ---------------------------------------------------------------------------
+
+const MODE_ALIASES = {
+  auto: 'auto',
+  '': 'auto',
+  자동: 'auto',
+  transit: 'transit',
+  public: 'transit',
+  publictransit: 'transit',
+  대중교통: 'transit',
+  bus: 'transit',
+  subway: 'transit',
+  car: 'car',
+  taxi: 'car',
+  drive: 'car',
+  driving: 'car',
+  자동차: 'car',
+  택시: 'car',
+  차: 'car',
+  차로: 'car',
+  walk: 'walk',
+  walking: 'walk',
+  foot: 'walk',
+  도보: 'walk',
+  도보로: 'walk',
+  걸어서: 'walk',
+  all: 'all',
+  compare: 'all',
+  전체: 'all',
+  비교: 'all',
+};
+
+/** mode 문자열을 auto / transit / car / walk / all 로 정규화 (모르는 값은 auto) */
+export function normalizeMode(value) {
+  const raw = String(value ?? '').trim().toLowerCase().replace(/\s+/g, '');
+  if (Object.prototype.hasOwnProperty.call(MODE_ALIASES, raw)) return MODE_ALIASES[raw];
+  return 'auto';
+}
+
+// dest 끝의 "도보", "걸어서", "택시", "차로" 같은 이동 수단 키워드
+const MODE_KEYWORD = '(도보(?:로)?|걸어서|걸어|걸어가|뚜벅뚜벅|뚜벅이|택시(?:로)?|차로|차\\s*타고|자동차(?:로)?|운전해서|드라이브)';
+const MODE_SUFFIX_RE = new RegExp(`(?:\\s|까지요|까지)*${MODE_KEYWORD}\\s*$`, 'u');
+const MODE_PREFIX_RE = new RegExp(`^${MODE_KEYWORD}\\s+(.+)$`, 'u');
+
+function keywordToMode(keyword) {
+  return /(도보|걸어|뚜벅)/.test(keyword) ? 'walk' : 'car';
+}
+
+/**
+ * 목적지 문자열 끝(또는 앞)에 붙은 이동 수단 키워드를 분리합니다.
+ * 예: "부산역까지 도보" -> { mode: 'walk', keyword: '도보', dest: '부산역' }
+ *     "서면역 택시로"  -> { mode: 'car', keyword: '택시로', dest: '서면역' }
+ *     "부산역"         -> { mode: null, keyword: null, dest: '부산역' }
+ */
+export function extractModeFromDest(dest) {
+  const text = cleanName(dest);
+  if (!text) return { mode: null, keyword: null, dest: text };
+
+  const suffix = text.match(MODE_SUFFIX_RE);
+  if (suffix) {
+    const keyword = suffix[1];
+    const rest = text.slice(0, suffix.index).replace(/\s+/g, ' ').trim();
+    return { mode: keywordToMode(keyword), keyword, dest: rest };
+  }
+
+  const prefix = text.match(MODE_PREFIX_RE);
+  if (prefix) {
+    const keyword = prefix[1];
+    const rest = prefix[2].replace(/\s+/g, ' ').trim();
+    return { mode: keywordToMode(keyword), keyword, dest: rest };
+  }
+
+  return { mode: null, keyword: null, dest: text };
+}
+
+// ---------------------------------------------------------------------------
 // TMAP 응답 파싱
 // ---------------------------------------------------------------------------
 
@@ -390,6 +470,49 @@ export function parseLeg(leg) {
   };
 }
 
+/** TMAP 자동차·보행자 경로(GeoJSON FeatureCollection)에서 totalTime·totalDistance 추출 */
+export function parseTmapRoute(data) {
+  const features = Array.isArray(data?.features) ? data.features : [];
+  let props = null;
+  for (const feature of features) {
+    const p = feature?.properties;
+    if (!p || typeof p !== 'object') continue;
+    const time = toNonNegativeNumber(p.totalTime);
+    const dist = toNonNegativeNumber(p.totalDistance);
+    if (time > 0 || dist > 0) {
+      props = p;
+      if (time > 0) break;
+    }
+  }
+  if (!props) return null;
+  const totalTime = toNonNegativeNumber(props.totalTime);
+  const totalDistance = toNonNegativeNumber(props.totalDistance);
+  if (totalTime <= 0) return null;
+  return {
+    totalTime,
+    totalMinutes: Math.max(1, Math.round(totalTime / 60)),
+    totalDistance,
+    totalFare: toNonNegativeNumber(props.totalFare),
+  };
+}
+
+/** 미터 -> "1.3km" / "450m" (표시용, 0 이하면 빈 문자열) */
+export function formatDistance(meters) {
+  const m = Number(meters);
+  if (!Number.isFinite(m) || m <= 0) return '';
+  if (m >= 1000) return `${(m / 1000).toFixed(1)}km`;
+  return `${Math.round(m)}m`;
+}
+
+/** 분 -> "32분" / "1시간 15분" */
+export function formatDurationMinutes(minutes) {
+  const m = Math.max(1, Math.round(Number(minutes) || 0));
+  if (m < 60) return `${m}분`;
+  const h = Math.floor(m / 60);
+  const rem = m % 60;
+  return rem === 0 ? `${h}시간` : `${h}시간 ${rem}분`;
+}
+
 /** TMAP itineraries[0] 을 요약/구간 목록으로 파싱 */
 export function parseItinerary(first) {
   if (!first || typeof first !== 'object') return null;
@@ -476,9 +599,9 @@ export function buildLegsSentence(legs) {
 
 /**
  * 최종 시리 안내 문장
- * @param {{origin?: {name?: string, specified?: boolean}|null, destination: {name: string}, itinerary: object, arriveBy?: object|null}} args
+ * @param {{origin?: {name?: string, specified?: boolean}|null, destination: {name: string}, itinerary: object, arriveBy?: object|null, comparisons?: {car?: object|null, walk?: object|null}|null}} args
  */
-export function buildSpeech({ origin, destination, itinerary, arriveBy = null }) {
+export function buildSpeech({ origin, destination, itinerary, arriveBy = null, comparisons = null }) {
   const destName = destination?.name || '목적지';
   const hasTransit = itinerary.legs.some((leg) => isTransitMode(leg.mode));
   const originName = origin?.specified ? origin.name : '';
@@ -486,7 +609,17 @@ export function buildSpeech({ origin, destination, itinerary, arriveBy = null })
 
   const fromPart = originName ? `${originName}에서 ` : '';
   const modeWord = hasTransit ? '대중교통으로' : '도보로';
-  sentences.push(`${fromPart}${destName}까지 ${modeWord} 약 ${itinerary.totalMinutes}분 걸립니다.`);
+  const comparisonParts = [];
+  if (comparisons?.car) {
+    comparisonParts.push(`택시로는 약 ${formatDurationMinutes(comparisons.car.totalMinutes)}`);
+  }
+  if (comparisons?.walk) {
+    comparisonParts.push(`도보로는 약 ${formatDurationMinutes(comparisons.walk.totalMinutes)}`);
+  }
+  const comparePart = comparisonParts.length ? `(${comparisonParts.join(', ')})` : '';
+  sentences.push(
+    `${fromPart}${destName}까지 ${modeWord} 약 ${formatDurationMinutes(itinerary.totalMinutes)}${comparePart} 걸립니다.`,
+  );
 
   if (hasTransit) {
     const farePart = itinerary.fare > 0 ? `요금은 ${formatWon(itinerary.fare)}원입니다.` : '';
@@ -503,6 +636,49 @@ export function buildSpeech({ origin, destination, itinerary, arriveBy = null })
 
   if (arriveBy) sentences.push(buildArriveBySentence(arriveBy));
 
+  return sentences.join(' ');
+}
+
+/** 도보 단독 안내 문장 */
+export function buildWalkSpeech({ origin, destination, walk, arriveBy = null }) {
+  const destName = destination?.name || '목적지';
+  const fromPart = origin?.specified ? `${origin.name}에서 ` : '';
+  const dist = formatDistance(walk.totalDistance);
+  const sentences = [
+    `${fromPart}${destName}까지 도보로 약 ${formatDurationMinutes(walk.totalMinutes)}${dist ? `(약 ${dist})` : ''} 걸립니다.`,
+  ];
+  if (arriveBy) sentences.push(buildArriveBySentence(arriveBy));
+  return sentences.join(' ');
+}
+
+/** 자동차/택시 단독 안내 문장 */
+export function buildCarSpeech({ origin, destination, car, arriveBy = null }) {
+  const destName = destination?.name || '목적지';
+  const fromPart = origin?.specified ? `${origin.name}에서 ` : '';
+  const dist = formatDistance(car.totalDistance);
+  const sentences = [
+    `${fromPart}${destName}까지 차나 택시로 약 ${formatDurationMinutes(car.totalMinutes)}${dist ? `(약 ${dist})` : ''} 걸립니다.`,
+  ];
+  if (arriveBy) sentences.push(buildArriveBySentence(arriveBy));
+  return sentences.join(' ');
+}
+
+/** 대중교통 없이 자동차·도보만 비교할 때의 안내 문장 (mode=all 대체용) */
+export function buildModesSpeech({ origin, destination, car = null, walk = null, arriveBy = null }) {
+  const destName = destination?.name || '목적지';
+  const fromPart = origin?.specified ? `${origin.name}에서 ` : '';
+  const parts = [];
+  if (car) {
+    const dist = formatDistance(car.totalDistance);
+    parts.push(`택시로 약 ${formatDurationMinutes(car.totalMinutes)}${dist ? `(약 ${dist})` : ''}`);
+  }
+  if (walk) {
+    const dist = formatDistance(walk.totalDistance);
+    parts.push(`도보로 약 ${formatDurationMinutes(walk.totalMinutes)}${dist ? `(약 ${dist})` : ''}`);
+  }
+  if (parts.length === 0) return '';
+  const sentences = [`${fromPart}${destName}까지 ${parts.join(', ')} 걸립니다.`];
+  if (arriveBy) sentences.push(buildArriveBySentence(arriveBy));
   return sentences.join(' ');
 }
 
@@ -568,6 +744,37 @@ async function findPlace(query, env, proximity) {
   return null;
 }
 
+/** TMAP 자동차·보행자 경로탐색 (GeoJSON FeatureCollection 응답) */
+async function fetchTmapGeoRoute(url, { startX, startY, endX, endY, startName, endName }, env, label) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      appKey: env.TMAP_APP_KEY,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify({
+      startX: String(startX),
+      startY: String(startY),
+      endX: String(endX),
+      endY: String(endY),
+      startName: cleanName(startName) || '출발지',
+      endName: cleanName(endName) || '도착지',
+      reqCoordType: 'WGS84GEO',
+      resCoordType: 'WGS84GEO',
+      searchOption: '0',
+    }),
+    signal: abortTimeout(),
+  });
+  if (!res.ok) {
+    const error = new Error(`TMAP ${label} API HTTP ${res.status}`);
+    error.code = 'tmap_http_error';
+    error.status = res.status;
+    throw error;
+  }
+  return res.json();
+}
+
 /** TMAP 대중교통 경로탐색 (POST /transit/routes) */
 async function fetchTmapTransit({ startX, startY, endX, endY }, env) {
   const res = await fetch(TMAP_TRANSIT_URL, {
@@ -615,32 +822,24 @@ function errorResult(code, speech, extra = {}) {
   return {
     ok: false,
     code,
+    mode: extra.mode ?? null,
+    requestedMode: extra.requestedMode ?? null,
     speech,
     origin: extra.origin ?? null,
     destination: extra.destination ?? null,
     summary: null,
+    routes: null,
     itinerary: null,
     error: null,
   };
 }
 
-function buildSummaryJson(itinerary, arriveBy) {
-  const summary = {
-    totalMinutes: itinerary.totalMinutes,
-    totalSeconds: itinerary.totalTime,
-    transferCount: itinerary.transferCount,
-    fare: itinerary.fare,
-    pathType: itinerary.pathType,
-    arriveBy: null,
-  };
-  if (!arriveBy) return summary;
-
+function arriveByToJson(arriveBy) {
+  if (!arriveBy) return null;
   if (!arriveBy.ok) {
-    summary.arriveBy = { requested: arriveBy.requested, parsed: false, reason: arriveBy.reason };
-    return summary;
+    return { requested: arriveBy.requested, parsed: false, reason: arriveBy.reason };
   }
-
-  summary.arriveBy = {
+  return {
     requested: arriveBy.requested,
     parsed: true,
     targetTime: toSeoulIso(arriveBy.targetMs),
@@ -650,23 +849,61 @@ function buildSummaryJson(itinerary, arriveBy) {
     minutesUntilDeparture: arriveBy.minutesUntilDeparture,
     isLate: arriveBy.isLate,
   };
-  return summary;
+}
+
+function buildSummaryJson(itinerary, arriveBy) {
+  return {
+    mode: 'transit',
+    totalMinutes: itinerary.totalMinutes,
+    totalSeconds: itinerary.totalTime,
+    transferCount: itinerary.transferCount,
+    fare: itinerary.fare,
+    pathType: itinerary.pathType,
+    arriveBy: arriveByToJson(arriveBy),
+  };
+}
+
+function buildGeoRouteSummary(mode, route, arriveBy) {
+  return {
+    mode,
+    totalMinutes: route.totalMinutes,
+    totalSeconds: route.totalTime,
+    distanceMeters: Math.round(route.totalDistance),
+    distanceText: formatDistance(route.totalDistance),
+    arriveBy: arriveByToJson(arriveBy),
+  };
 }
 
 /**
- * 대중교통 안내 한 건 처리.
- * @param {object} params { lat, lng, origin, dest, arriveBy, format }
+ * 길안내 한 건 처리 (mode: auto / transit / car / walk / all).
+ * @param {object} params { lat, lng, origin, dest, arriveBy, mode, format }
  * @param {object} env    { KAKAO_REST_API_KEY, TMAP_APP_KEY }
- * @returns 결과 객체 { ok, code, speech, origin, destination, summary, itinerary }
+ * @returns 결과 객체 { ok, code, mode, requestedMode, speech, origin, destination, summary, routes, itinerary }
  */
 export async function handleTransit(params, env, nowMs = Date.now()) {
-  const destQuery = cleanName(params?.dest);
-  if (!destQuery) {
+  const rawDest = cleanName(params?.dest);
+  if (!rawDest) {
     return errorResult(
       'missing_destination',
       '어디로 가는지 목적지를 말해주세요. 예를 들어 "부산역까지"처럼 말하면 됩니다.',
     );
   }
+
+  const requestedMode = normalizeMode(params?.mode);
+  const keywordInfo =
+    requestedMode === 'auto'
+      ? extractModeFromDest(rawDest)
+      : { mode: null, keyword: null, dest: rawDest };
+  const destQuery = keywordInfo.dest;
+  if (!destQuery) {
+    return errorResult(
+      'missing_destination',
+      '어디로 가는지 목적지를 말해주세요. 예를 들어 "부산역까지"처럼 말하면 됩니다.',
+      { requestedMode },
+    );
+  }
+  const effectiveMode = requestedMode === 'auto' ? keywordInfo.mode ?? 'auto' : requestedMode;
+  const resolvedModeName = effectiveMode === 'auto' ? 'transit+car' : effectiveMode;
 
   const kakaoKey = env?.KAKAO_REST_API_KEY;
   const tmapKey = env?.TMAP_APP_KEY;
@@ -674,6 +911,7 @@ export async function handleTransit(params, env, nowMs = Date.now()) {
     return errorResult(
       'missing_api_key',
       '교통 안내 서버에 API 키가 설정되지 않았습니다. KAKAO_REST_API_KEY와 TMAP_APP_KEY를 등록해주세요.',
+      { requestedMode, mode: resolvedModeName },
     );
   }
 
@@ -739,61 +977,174 @@ export async function handleTransit(params, env, nowMs = Date.now()) {
     );
   }
 
-  // 3) TMAP 대중교통 경로조회
-  let tmapResponse;
-  try {
-    tmapResponse = await fetchTmapTransit(
-      {
-        startX: origin.lng,
-        startY: origin.lat,
-        endX: destination.lng,
-        endY: destination.lat,
-      },
-      env,
-    );
-  } catch (error) {
-    console.error('TMAP request failed', error?.message || error);
-    return errorResult(
-      'tmap_error',
-      '대중교통 경로를 불러오지 못했습니다. 잠시 후 다시 시도해주세요.',
-      { origin: publicOrigin(origin), destination: publicDestination(destination) },
-    );
+  // 3) TMAP 경로조회 (요청한 수단만 병렬 호출 — 대중교통 일 10건 한도를 아낌)
+  const points = {
+    startX: origin.lng,
+    startY: origin.lat,
+    endX: destination.lng,
+    endY: destination.lat,
+    startName: origin.name || originPhrase || '출발지',
+    endName: destination.name || destQuery || '도착지',
+  };
+
+  const wantTransit = effectiveMode === 'transit' || effectiveMode === 'all' || effectiveMode === 'auto';
+  const wantCar = effectiveMode === 'car' || effectiveMode === 'all' || effectiveMode === 'auto';
+  const wantWalk = effectiveMode === 'walk' || effectiveMode === 'all';
+
+  const [transitSettled, carSettled, walkSettled] = await Promise.allSettled([
+    wantTransit ? fetchTmapTransit(points, env) : Promise.resolve(null),
+    wantCar ? fetchTmapGeoRoute(TMAP_CAR_URL, points, env, 'car') : Promise.resolve(null),
+    wantWalk ? fetchTmapGeoRoute(TMAP_WALK_URL, points, env, 'pedestrian') : Promise.resolve(null),
+  ]);
+
+  const errExtra = {
+    origin: publicOrigin(origin),
+    destination: publicDestination(destination),
+    requestedMode,
+    mode: resolvedModeName,
+  };
+
+  // 대중교통 경로
+  let transitItinerary = null;
+  let transitError = null;
+  if (wantTransit) {
+    if (transitSettled.status === 'rejected') {
+      console.error('TMAP transit request failed', transitSettled.reason?.message || transitSettled.reason);
+      transitError = {
+        code: 'tmap_error',
+        speech: '대중교통 경로를 불러오지 못했습니다. 잠시 후 다시 시도해주세요.',
+      };
+    } else {
+      const firstItinerary = transitSettled.value?.metaData?.plan?.itineraries?.[0];
+      if (!firstItinerary) {
+        transitError = {
+          code: 'route_not_found',
+          speech: `${destination.name}까지 가는 대중교통 경로를 찾지 못했습니다. 가까운 역이나 정류장 이름으로 다시 말해보세요.`,
+        };
+      } else {
+        transitItinerary = parseItinerary(firstItinerary);
+      }
+    }
   }
 
-  const firstItinerary = tmapResponse?.metaData?.plan?.itineraries?.[0];
-  if (!firstItinerary) {
-    return errorResult(
-      'route_not_found',
-      `${destination.name}까지 가는 대중교통 경로를 찾지 못했습니다. 가까운 역이나 정류장 이름으로 다시 말해보세요.`,
-      { origin: publicOrigin(origin), destination: publicDestination(destination) },
-    );
+  // 자동차·도보 경로
+  let carRoute = null;
+  let walkRoute = null;
+  let carFailed = false;
+  let walkFailed = false;
+  if (wantCar) {
+    if (carSettled.status === 'rejected') {
+      carFailed = true;
+      console.error('TMAP car request failed', carSettled.reason?.message || carSettled.reason);
+    } else {
+      carRoute = parseTmapRoute(carSettled.value);
+    }
+  }
+  if (wantWalk) {
+    if (walkSettled.status === 'rejected') {
+      walkFailed = true;
+      console.error('TMAP walk request failed', walkSettled.reason?.message || walkSettled.reason);
+    } else {
+      walkRoute = parseTmapRoute(walkSettled.value);
+    }
   }
 
-  // 4) 응답 파싱 + 도착 희망 시각 계산 + 시리 문장 생성
-  const itinerary = parseItinerary(firstItinerary);
+  // 단독 모드에서 경로를 얻지 못한 경우
+  if (effectiveMode === 'walk' && !walkRoute) {
+    return errorResult(
+      walkFailed ? 'tmap_error' : 'route_not_found',
+      walkFailed
+        ? '도보 경로를 불러오지 못했습니다. 잠시 후 다시 시도해주세요.'
+        : `${destination.name}까지 가는 도보 경로를 찾지 못했습니다.`,
+      errExtra,
+    );
+  }
+  if (effectiveMode === 'car' && !carRoute) {
+    return errorResult(
+      carFailed ? 'tmap_error' : 'route_not_found',
+      carFailed
+        ? '차량 경로를 불러오지 못했습니다. 잠시 후 다시 시도해주세요.'
+        : `${destination.name}까지 가는 차량 경로를 찾지 못했습니다.`,
+      errExtra,
+    );
+  }
+  if (effectiveMode === 'transit' && !transitItinerary) {
+    return errorResult(transitError.code, transitError.speech, errExtra);
+  }
+  if ((effectiveMode === 'auto' || effectiveMode === 'all') && !transitItinerary) {
+    // auto는 대중교통 우선 안내라 기존 오류 문장을, all은 택시·도보라도 있으면 비교 안내
+    if (effectiveMode === 'auto' || (!carRoute && !walkRoute)) {
+      return errorResult(transitError.code, transitError.speech, errExtra);
+    }
+  }
+
+  // 4) 도착 희망 시각 계산 + 시리 문장 생성
   const arriveByRaw = cleanName(params?.arriveBy);
-  const arriveByResult = arriveByRaw
-    ? computeArriveBy(arriveByRaw, itinerary.totalTime, nowMs)
-    : null;
+  const computeArrive = (seconds) => (arriveByRaw ? computeArriveBy(arriveByRaw, seconds, nowMs) : null);
 
-  const speech = buildSpeech({
-    origin: { name: origin.name || originPhrase, specified: origin.source === 'search' },
-    destination,
-    itinerary,
-    arriveBy: arriveByResult,
-  });
+  const transitArrive = transitItinerary ? computeArrive(transitItinerary.totalTime) : null;
+  const carArrive = carRoute ? computeArrive(carRoute.totalTime) : null;
+  const walkArrive = walkRoute ? computeArrive(walkRoute.totalTime) : null;
+
+  const originSpeech = { name: origin.name || originPhrase, specified: origin.source === 'search' };
+  const routes = {};
+  let speech = '';
+  let summary = null;
+  let itineraryLegs = null;
+
+  if (transitItinerary) {
+    const comparisons = {};
+    if (carRoute && (effectiveMode === 'auto' || effectiveMode === 'all')) comparisons.car = carRoute;
+    if (walkRoute && effectiveMode === 'all') comparisons.walk = walkRoute;
+    speech = buildSpeech({
+      origin: originSpeech,
+      destination,
+      itinerary: transitItinerary,
+      arriveBy: transitArrive,
+      comparisons: Object.keys(comparisons).length ? comparisons : null,
+    });
+    summary = buildSummaryJson(transitItinerary, transitArrive);
+    routes.transit = summary;
+    itineraryLegs = transitItinerary.legs;
+  } else if (effectiveMode === 'all') {
+    const fallbackArrive = carArrive || walkArrive;
+    speech = buildModesSpeech({
+      origin: originSpeech,
+      destination,
+      car: carRoute,
+      walk: walkRoute,
+      arriveBy: fallbackArrive,
+    });
+    summary = carRoute
+      ? buildGeoRouteSummary('car', carRoute, carArrive)
+      : buildGeoRouteSummary('walk', walkRoute, walkArrive);
+  } else if (effectiveMode === 'walk') {
+    speech = buildWalkSpeech({ origin: originSpeech, destination, walk: walkRoute, arriveBy: walkArrive });
+    summary = buildGeoRouteSummary('walk', walkRoute, walkArrive);
+  } else {
+    speech = buildCarSpeech({ origin: originSpeech, destination, car: carRoute, arriveBy: carArrive });
+    summary = buildGeoRouteSummary('car', carRoute, carArrive);
+  }
+
+  if (carRoute) routes.car = buildGeoRouteSummary('car', carRoute, carArrive);
+  if (walkRoute) routes.walk = buildGeoRouteSummary('walk', walkRoute, walkArrive);
+  if (!summary && carRoute) summary = routes.car;
+  if (!summary && walkRoute) summary = routes.walk;
 
   return {
     ok: true,
     code: null,
+    mode: resolvedModeName,
+    requestedMode,
     speech,
     origin: {
       ...publicOrigin(origin),
       specified: origin.source === 'search',
     },
     destination: publicDestination(destination),
-    summary: buildSummaryJson(itinerary, arriveByResult),
-    itinerary: itinerary.legs,
+    summary,
+    routes,
+    itinerary: itineraryLegs,
     error: null,
   };
 }
@@ -831,6 +1182,7 @@ export function paramsFromObject(obj) {
     origin: pick('origin', 'from'),
     dest: pick('dest', 'q', 'destination', 'query'),
     arriveBy: pick('arriveBy', 'arrive_by', 'arrive', 'by'),
+    mode: pick('mode', 'routeMode', 'travelMode'),
     format,
   };
 }
@@ -874,9 +1226,12 @@ function renderResponse(result, format) {
   if (format === 'json') {
     const payload = {
       speech: result.speech,
+      mode: result.mode ?? null,
+      requestedMode: result.requestedMode ?? null,
       origin: result.origin ?? null,
       destination: result.destination ?? null,
       summary: result.summary ?? null,
+      routes: result.routes ?? null,
       itinerary: result.itinerary ?? null,
       error: result.ok ? null : { code: result.code, message: result.speech },
     };
@@ -967,9 +1322,12 @@ export default {
         return new Response(
           JSON.stringify({
             speech: message,
+            mode: null,
+            requestedMode: null,
             origin: null,
             destination: null,
             summary: null,
+            routes: null,
             itinerary: null,
             error: { code: 'internal_error', message },
           }),

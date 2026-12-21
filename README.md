@@ -3,7 +3,8 @@
 아이폰 **시리(단축어)** 가 그대로 읽어주는 한국어 대중교통 길안내를 위한 무료 **Cloudflare Workers** 서버리스 함수입니다.
 
 - 장소 검색: **Kakao Local 키워드 검색 API**
-- 대중교통 경로: **SK open API TMAP 대중교통 경로탐색 API**
+- 경로 탐색: **SK open API TMAP** — 대중교통(`/transit/routes`), 자동차(`/tmap/routes`), 보행자(`/tmap/routes/pedestrian`)
+- `mode` 파라미터로 대중교통 · 택시(자동차) · 도보를 고르거나 비교할 수 있습니다. 기본값 `auto`는 대중교통과 택시를 함께 조회해 비교하고, 목적지에 `도보`·`걸어서`·`택시`·`차로` 같은 키워드가 붙으면 그 수단으로 자동 전환합니다.
 - 외부 런타임 의존성 없이 표준 Web Fetch API만 사용합니다. (Node 의존성은 배포용 devDependency `wrangler`뿐)
 - 기본 응답은 `text/plain; charset=utf-8` 한국어 문장 한 덩어리라, 단축어의 **"텍스트 말하기"** 액션에 그대로 넣어 시리가 읽게 할 수 있습니다.
 - 출발지는 말하지 않으면 **현재 위치**, 장소명을 말하면 **그 장소**를 출발지로 씁니다.
@@ -16,7 +17,12 @@
 2. 출발지를 정합니다.
    - `origin`이 비어 있거나 `현재 위치`, `내 위치`, `지금 위치`, `여기` 같은 표현이면 → 요청에 함께 온 현재 위치 좌표(`lat`/`lng` 또는 `startY`/`startX`)를 사용합니다.
    - `origin`에 구체적인 장소명(예: `서면역`, `서울역`)이 들어오면 → Kakao Local 키워드 검색으로 출발지 좌표를 먼저 조회해 `startX`/`startY`로 사용합니다.
-3. TMAP 대중교통 경로탐색 API로 출발지 → 목적지 경로를 조회합니다.
+3. `mode`(기본 `auto`)에 따라 TMAP 경로를 조회합니다.
+   - `auto`: `dest` 끝에 `도보`·`걸어서`·`택시`·`차로` 같은 키워드가 있으면 해당 수단(`walk`/`car`)으로 전환하고 검색어에서 키워드를 뺍니다. 키워드가 없으면 **대중교통 + 택시**를 함께 조회해 `"…까지 대중교통으로 약 36분(택시로는 약 24분) 걸립니다."`처럼 비교해 안내합니다.
+   - `walk`: 보행자 API만 호출해 도보 시간·거리를 안내합니다. (대중교통 API 일 한도를 쓰지 않음)
+   - `car` / `taxi`: 자동차 API만 호출해 차·택시 시간·거리를 안내합니다.
+   - `all`: 대중교통 + 택시 + 도보 3가지를 모두 조회해 비교 요약합니다.
+   - `transit`: 대중교통만 조회합니다(비교 문구 없음).
 4. 응답의 첫 번째 경로(총 소요시간, 환승 횟수, 요금, 도보·버스·지하철 구간)를 정리해 시리가 듣기 편한 한국어 문장을 만듭니다.
 5. `arriveBy`(도착 희망 시각)가 있으면 **Asia/Seoul(UTC+9)** 기준으로 권장 출발 시각을 계산합니다.
    - 권장 출발 시각 = 목표 도착 시각 − 총 소요시간 − 여유 5분
@@ -25,13 +31,25 @@
 
 ### 시리 안내 문장 예시
 
-출발지를 말하지 않은 경우(현재 위치 기준):
+출발지를 말하지 않은 경우(현재 위치 기준, 기본 `auto`):
 
-> 부산역까지 대중교통으로 약 32분 걸립니다. 환승은 1회, 요금은 1,550원입니다. 먼저 시민공원 정류장까지 도보로 약 3분 걸립니다. 시민공원 정류장에서 27번 버스를 타고 경성대부경대역에서 내려 지하철 2호선으로 갈아타고 부산역에서 내립니다. 내려서 목적지까지 도보로 약 2분 걸립니다. 63분 뒤인 오후 3시 23분까지 출발하시면 오후 3시 55분쯤 도착합니다.
+> 부산역까지 대중교통으로 약 32분(택시로는 약 24분) 걸립니다. 환승은 1회, 요금은 1,550원입니다. 먼저 시민공원 정류장까지 도보로 약 3분 걸립니다. 시민공원 정류장에서 27번 버스를 타고 경성대부경대역에서 내려 지하철 2호선으로 갈아타고 부산역에서 내립니다. 내려서 목적지까지 도보로 약 2분 걸립니다. 63분 뒤인 오후 3시 23분까지 출발하시면 오후 3시 55분쯤 도착합니다.
 
 출발지를 `서면역`으로 지정한 경우:
 
-> 서면역에서 부산역까지 대중교통으로 약 32분 걸립니다. 환승은 1회, 요금은 1,550원입니다. …
+> 서면역에서 부산역까지 대중교통으로 약 32분(택시로는 약 24분) 걸립니다. …
+
+`mode=walk`(또는 `dest=부산역 도보`):
+
+> 부산역까지 도보로 약 25분(약 1.3km) 걸립니다.
+
+`mode=car` / `mode=taxi`(또는 `dest=부산역 택시`):
+
+> 부산역까지 차나 택시로 약 24분(약 12.3km) 걸립니다.
+
+`mode=all`:
+
+> 부산역까지 대중교통으로 약 32분(택시로는 약 24분, 도보로는 약 25분) 걸립니다. 환승은 1회, 요금은 1,550원입니다. …
 
 ---
 
@@ -53,8 +71,15 @@
 | `lat` | `startY`, `latitude` | 조건부 | 현재 위치 위도. `origin`이 비어 있거나 "현재 위치" 표현일 때 출발지로 사용 |
 | `lng` | `startX`, `longitude` | 조건부 | 현재 위치 경도 |
 | `origin` | `from` | 아니오 | 출발지. 비우거나 `현재 위치`, `내 위치`, `지금 위치`, `여기`, `여기서`, `현재 위치에서` 등이면 현재 위치 좌표 사용. 장소명이면 Kakao 검색으로 좌표 조회 |
-| `arriveBy` | `arrive_by`, `arrive`, `by` | 아니오 | 도착 희망 시각. `14:30`, `오후 3시`, `3시 반`, `15시 20분`, `저녁 7시 30분`, `세 시 반`, `정오`, `자정` 등 |
+| `arriveBy` | `arrive_by`, `arrive`, `by` | 아니오 | 도착 희망 시각. `14:30`, `오후 3시`, `3시 반`, `15시 20분`, `저녁 7시 30분`, `세 시 반`, `정오`, `자정` 등. `walk`·`car` 모드에서도 해당 수단의 소요시간으로 권장 출발 시각을 계산 |
+| `mode` | `routeMode`, `travelMode` | 아니오 | `auto`(기본) / `transit` / `car`(`taxi`) / `walk` / `all`. 모르는 값은 `auto`로 처리 |
 | `format` | — | 아니오 | `text`(기본) 또는 `json` |
+
+이동 수단 키워드 자동 감지 (`mode`가 비어 있거나 `auto`일 때)
+
+- `dest` 끝(또는 앞)에 `도보`·`도보로`·`걸어서`·`걸어`·`뚜벅` → `walk` 모드, 검색어에서는 키워드 제거 (`"부산역까지 도보"` → `"부산역"` 검색)
+- `dest` 끝(또는 앞)에 `택시`·`택시로`·`차로`·`차 타고`·`자동차`·`운전해서` → `car` 모드
+- 키워드가 없으면 `auto` → 대중교통 + 택시 비교
 
 시각 표현 참고
 
@@ -76,10 +101,13 @@
 
 ```json
 {
-  "speech": "서면역에서 부산역까지 대중교통으로 약 32분 걸립니다. ...",
+  "speech": "서면역에서 부산역까지 대중교통으로 약 32분(택시로는 약 24분) 걸립니다. ...",
+  "mode": "transit+car",
+  "requestedMode": "auto",
   "origin": { "name": "서면역", "lat": 35.1575, "lng": 129.0593, "source": "search", "specified": true },
   "destination": { "name": "부산역", "lat": 35.1151, "lng": 129.0414 },
   "summary": {
+    "mode": "transit",
     "totalMinutes": 32,
     "totalSeconds": 1920,
     "transferCount": 1,
@@ -95,6 +123,10 @@
       "minutesUntilDeparture": 63,
       "isLate": false
     }
+  },
+  "routes": {
+    "transit": { "mode": "transit", "totalMinutes": 32, "totalSeconds": 1920, "transferCount": 1, "fare": 1550, "pathType": 3, "arriveBy": null },
+    "car": { "mode": "car", "totalMinutes": 24, "totalSeconds": 1440, "distanceMeters": 12300, "distanceText": "12.3km", "arriveBy": null }
   },
   "itinerary": [
     {
@@ -126,8 +158,12 @@
 }
 ```
 
+- `mode`는 실제 처리한 수단이다: `transit` / `car` / `walk` / `all` / `transit+car`(auto 비교). `requestedMode`는 요청에서 정규화한 값(`auto` 등).
+- `routes`에는 조회한 수단별 요약이 들어간다. `car`·`walk` 요약은 `distanceMeters`·`distanceText`를 가진다.
+- `summary`는 대표 수단의 요약이다(대중교통이 있으면 `transit`, 단독 모드면 그 수단).
+- `itinerary`는 대중교통 구간 목록이고, `walk`·`car` 단독 응답에서는 `null`이다.
 - `origin.name`은 현재 위치 출발일 때 `null`이고 `origin.source`가 `"current"`입니다.
-- 오류일 때도 `speech`, `origin`, `destination`, `summary`, `itinerary`, `error` 키가 모두 있고, `error`에 `{ "code", "message" }`가 들어갑니다.
+- 오류일 때도 `speech`, `mode`, `requestedMode`, `origin`, `destination`, `summary`, `routes`, `itinerary`, `error` 키가 모두 있고, `error`에 `{ "code", "message" }`가 들어갑니다.
 - `arriveBy`를 알아듣지 못하면 `summary.arriveBy`는 `{ "requested": "...", "parsed": false, "reason": "unparsed" }`가 됩니다.
 
 ### 상태 코드 · 오류 처리
@@ -145,8 +181,20 @@
 ### 요청 예시
 
 ```bash
-# 현재 위치 기준 (출발지 생략)
+# 현재 위치 기준 (출발지 생략, 대중교통 + 택시 비교)
 curl 'https://siri-transit-ko.<서브도메인>.workers.dev/?lat=35.1374&lng=129.0632&dest=부산역'
+
+# 도보만 (대중교통 API 미호출)
+curl 'https://siri-transit-ko.<서브도메인>.workers.dev/?lat=35.1374&lng=129.0632&dest=부산역&mode=walk'
+
+# 택시/자동차만 (대중교통 API 미호출)
+curl 'https://siri-transit-ko.<서브도메인>.workers.dev/?lat=35.1374&lng=129.0632&dest=부산역&mode=taxi'
+
+# 목적지 키워드로 자동 전환 ("부산역"으로 검색)
+curl 'https://siri-transit-ko.<서브도메인>.workers.dev/?lat=35.1374&lng=129.0632&dest=부산역까지%20도보'
+
+# 3가지 수단 비교
+curl 'https://siri-transit-ko.<서브도메인>.workers.dev/?lat=35.1374&lng=129.0632&dest=부산역&mode=all'
 
 # 출발지 지정 + 도착 희망 시각 + JSON
 curl 'https://siri-transit-ko.<서브도메인>.workers.dev/?lat=35.1374&lng=129.0632&origin=서면역&dest=부산역&arriveBy=오후%203시%20반&format=json'
@@ -168,8 +216,10 @@ curl -X POST 'https://siri-transit-ko.<서브도메인>.workers.dev/' \
    - 앱 키 → **REST API 키** 복사
    - 내 애플리케이션 → 제품 설정 → **카카오맵** 사용 설정 ON
 2. **TMAP appKey**
-   - [SK open API](https://openapi.sk.com) 가입 → **TMAP 대중교통 API** 신청
+   - [SK open API](https://openapi.sk.com) 가입 → **TMAP** 상품 신청 (대중교통 경로안내 · 자동차 경로안내 · 보행자 경로안내)
    - 발급된 **appKey** 복사
+
+> 대중교통 경로안내는 무료 한도가 하루 10건 정도로 작습니다. `walk`·`car`(taxi) 모드는 같은 appKey로 자동차·보행자 API(일 1,000건 무료)만 호출해 대중교통 한도를 추가로 쓰지 않습니다. `auto`(키워드 없음)와 `all`은 대중교통을 함께 조회합니다.
 
 > 두 키 모두 Cloudflare에 시크릿으로만 저장합니다. 저장소·URL·단축어에 적지 마세요.
 
@@ -246,6 +296,7 @@ TMAP_APP_KEY=...
 | `목적지/출발지를 찾지 못했습니다` | 장소 이름을 정확히 말했는지(예: `서면역`, `부산역`). 목적지 뒤에 `까지`가 붙어도 자동으로 한 번 더 검색합니다 |
 | `현재 위치를 알 수 없습니다` | 단축어에서 `위치 세부사항 가져오기`의 `위도`·`경도`가 URL의 `lat`·`lng`에 들어갔는지, 위치 권한이 허용인지 확인 |
 | `대중교통 경로를 찾지 못했습니다` | 출발지·목적지가 너무 가깝거나 도서·산간인지 확인. 가까운 역·정류장 이름으로 시도 |
+| `도보/차량 경로를 찾지 못했습니다` | 목적지가 너무 가깝거나 차량 진입이 안 되는 곳인지 확인. `mode=transit`으로 대중교통 안내 시도 |
 | `경로를 불러오지 못했습니다` / `검색에 실패했습니다` | TMAP·Kakao 키 오류(401 등) 또는 무료 한도 초과. 콘솔에서 키·사용량 확인 |
 
 ---

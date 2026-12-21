@@ -6,13 +6,18 @@ import worker, {
   buildLegsSentence,
   buildSpeech,
   computeArriveBy,
+  extractModeFromDest,
+  formatDistance,
+  formatDurationMinutes,
   formatKoreanTime,
   formatRouteLabel,
   handleTransit,
   hasBatchim,
   isCurrentLocationPhrase,
+  normalizeMode,
   parseItinerary,
   parseTimeExpression,
+  parseTmapRoute,
 } from '../src/index.js';
 
 // 2026-12-22 14:20:00 KST (UTC 05:20)
@@ -102,16 +107,53 @@ const TMAP_SAMPLE = {
   },
 };
 
-const EXPECTED_SPEECH_NO_ORIGIN =
+const TMAP_CAR_SAMPLE = {
+  type: 'FeatureCollection',
+  features: [
+    {
+      type: 'Feature',
+      geometry: { type: 'Point', coordinates: [129.0414, 35.1151] },
+      properties: { totalTime: 1440, totalDistance: 12300, totalFare: 18000 },
+    },
+    {
+      type: 'Feature',
+      geometry: { type: 'LineString', coordinates: [] },
+      properties: { index: 0, pointIndex: 0, sectionTime: 1440, distance: 12300 },
+    },
+  ],
+};
+
+const TMAP_WALK_SAMPLE = {
+  type: 'FeatureCollection',
+  features: [
+    {
+      type: 'Feature',
+      geometry: { type: 'Point', coordinates: [129.0414, 35.1151] },
+      properties: { totalTime: 1500, totalDistance: 1320, index: 0, pointIndex: 0 },
+    },
+    {
+      type: 'Feature',
+      geometry: { type: 'LineString', coordinates: [] },
+      properties: { index: 0, pointIndex: 0, sectionTime: 1500, distance: 1320 },
+    },
+  ],
+};
+
+const EXPECTED_TRANSIT_ONLY_SPEECH =
   '부산역까지 대중교통으로 약 32분 걸립니다. ' +
   '환승은 1회, 요금은 1,550원입니다. ' +
   '먼저 시민공원 정류장까지 도보로 약 3분 걸립니다. ' +
   '시민공원 정류장에서 27번 버스를 타고 경성대부경대역에서 내려 지하철 2호선으로 갈아타고 부산역에서 내립니다. ' +
   '내려서 목적지까지 도보로 약 2분 걸립니다.';
 
+const EXPECTED_SPEECH_NO_ORIGIN = EXPECTED_TRANSIT_ONLY_SPEECH.replace(
+  '약 32분 걸립니다.',
+  '약 32분(택시로는 약 24분) 걸립니다.',
+);
+
 const EXPECTED_SPEECH_WITH_ORIGIN = EXPECTED_SPEECH_NO_ORIGIN.replace(
-  '부산역까지 대중교통으로 약 32분 걸립니다.',
-  '서면역에서 부산역까지 대중교통으로 약 32분 걸립니다.',
+  '부산역까지 대중교통으로 약 32분(택시로는 약 24분) 걸립니다.',
+  '서면역에서 부산역까지 대중교통으로 약 32분(택시로는 약 24분) 걸립니다.',
 );
 
 function jsonResponse(data, status = 200) {
@@ -122,7 +164,7 @@ function jsonResponse(data, status = 200) {
 }
 
 function installMockFetch(options = {}) {
-  const calls = { kakao: [], tmap: [] };
+  const calls = { kakao: [], tmap: [], tmapCar: [], tmapWalk: [] };
   const original = globalThis.fetch;
   globalThis.fetch = async (input, init = {}) => {
     const urlString = String(input);
@@ -142,6 +184,20 @@ function installMockFetch(options = {}) {
         return jsonResponse({ error: 'error' }, options.tmapStatus);
       }
       return jsonResponse(options.tmapResponse ?? TMAP_SAMPLE);
+    }
+    if (urlString === 'https://apis.openapi.sk.com/tmap/routes?version=1') {
+      calls.tmapCar.push({ headers: init.headers || {}, body: JSON.parse(init.body) });
+      if (options.tmapCarStatus && options.tmapCarStatus !== 200) {
+        return jsonResponse({ error: 'error' }, options.tmapCarStatus);
+      }
+      return jsonResponse(options.tmapCarResponse ?? TMAP_CAR_SAMPLE);
+    }
+    if (urlString === 'https://apis.openapi.sk.com/tmap/routes/pedestrian?version=1') {
+      calls.tmapWalk.push({ headers: init.headers || {}, body: JSON.parse(init.body) });
+      if (options.tmapWalkStatus && options.tmapWalkStatus !== 200) {
+        return jsonResponse({ error: 'error' }, options.tmapWalkStatus);
+      }
+      return jsonResponse(options.tmapWalkResponse ?? TMAP_WALK_SAMPLE);
     }
     throw new Error(`unexpected fetch: ${urlString}`);
   };
@@ -309,6 +365,71 @@ test('현재 위치 표현 판별', () => {
 });
 
 // ---------------------------------------------------------------------------
+// 이동 수단(mode) · 목적지 키워드 자동 감지
+// ---------------------------------------------------------------------------
+
+test('mode 파라미터 정규화', () => {
+  assert.equal(normalizeMode(undefined), 'auto');
+  assert.equal(normalizeMode(''), 'auto');
+  assert.equal(normalizeMode('auto'), 'auto');
+  assert.equal(normalizeMode('transit'), 'transit');
+  assert.equal(normalizeMode('대중교통'), 'transit');
+  assert.equal(normalizeMode('car'), 'car');
+  assert.equal(normalizeMode('taxi'), 'car');
+  assert.equal(normalizeMode('택시'), 'car');
+  assert.equal(normalizeMode('walk'), 'walk');
+  assert.equal(normalizeMode('도보'), 'walk');
+  assert.equal(normalizeMode('all'), 'all');
+  assert.equal(normalizeMode('알수없음'), 'auto');
+});
+
+test('dest 키워드로 도보·택시 모드 자동 감지 및 제거', () => {
+  assert.deepEqual(extractModeFromDest('부산역 도보'), { mode: 'walk', keyword: '도보', dest: '부산역' });
+  assert.deepEqual(extractModeFromDest('부산역까지 걸어서'), { mode: 'walk', keyword: '걸어서', dest: '부산역' });
+  assert.deepEqual(extractModeFromDest('부산역까지 도보로'), { mode: 'walk', keyword: '도보로', dest: '부산역' });
+  assert.deepEqual(extractModeFromDest('부산역까지 택시'), { mode: 'car', keyword: '택시', dest: '부산역' });
+  assert.deepEqual(extractModeFromDest('서면역 차로'), { mode: 'car', keyword: '차로', dest: '서면역' });
+  assert.deepEqual(extractModeFromDest('서면역까지 택시로'), { mode: 'car', keyword: '택시로', dest: '서면역' });
+  assert.deepEqual(extractModeFromDest('걸어서 부산역'), { mode: 'walk', keyword: '걸어서', dest: '부산역' });
+  assert.deepEqual(extractModeFromDest('택시로 부산역'), { mode: 'car', keyword: '택시로', dest: '부산역' });
+  assert.deepEqual(extractModeFromDest('부산역'), { mode: null, keyword: null, dest: '부산역' });
+  assert.deepEqual(extractModeFromDest(''), { mode: null, keyword: null, dest: '' });
+});
+
+test('parseTmapRoute / 거리·시간 표기', () => {
+  assert.deepEqual(parseTmapRoute(TMAP_WALK_SAMPLE), {
+    totalTime: 1500,
+    totalMinutes: 25,
+    totalDistance: 1320,
+    totalFare: 0,
+  });
+  const car = parseTmapRoute(TMAP_CAR_SAMPLE);
+  assert.equal(car.totalTime, 1440);
+  assert.equal(car.totalMinutes, 24);
+  assert.equal(car.totalDistance, 12300);
+  assert.equal(car.totalFare, 18000);
+  // 첫 feature에 totalTime이 없어도 totalTime이 있는 feature를 찾아 읽는다
+  assert.deepEqual(
+    parseTmapRoute({
+      features: [
+        { properties: { index: 0 } },
+        { properties: { totalTime: 600, totalDistance: 800 } },
+      ],
+    }),
+    { totalTime: 600, totalMinutes: 10, totalDistance: 800, totalFare: 0 },
+  );
+  assert.equal(parseTmapRoute({ features: [] }), null);
+  assert.equal(parseTmapRoute(null), null);
+
+  assert.equal(formatDistance(12300), '12.3km');
+  assert.equal(formatDistance(450), '450m');
+  assert.equal(formatDistance(0), '');
+  assert.equal(formatDurationMinutes(25), '25분');
+  assert.equal(formatDurationMinutes(60), '1시간');
+  assert.equal(formatDurationMinutes(75), '1시간 15분');
+});
+
+// ---------------------------------------------------------------------------
 // TMAP 파싱 / 문장 생성
 // ---------------------------------------------------------------------------
 
@@ -352,14 +473,28 @@ test('buildSpeech: 출발지 미지정 / 지정 문장', () => {
     destination: { name: '부산역' },
     itinerary,
   });
-  assert.equal(withoutOrigin, EXPECTED_SPEECH_NO_ORIGIN);
+  assert.equal(withoutOrigin, EXPECTED_TRANSIT_ONLY_SPEECH);
 
   const withOrigin = buildSpeech({
     origin: { name: '서면역', specified: true },
     destination: { name: '부산역' },
     itinerary,
   });
-  assert.equal(withOrigin, EXPECTED_SPEECH_WITH_ORIGIN);
+  assert.equal(
+    withOrigin,
+    EXPECTED_TRANSIT_ONLY_SPEECH.replace(
+      '부산역까지 대중교통으로 약 32분 걸립니다.',
+      '서면역에서 부산역까지 대중교통으로 약 32분 걸립니다.',
+    ),
+  );
+
+  const withComparison = buildSpeech({
+    origin: { name: null, specified: false },
+    destination: { name: '부산역' },
+    itinerary,
+    comparisons: { car: { totalMinutes: 24 } },
+  });
+  assert.equal(withComparison, EXPECTED_SPEECH_NO_ORIGIN);
 });
 
 // ---------------------------------------------------------------------------
@@ -703,6 +838,256 @@ test('잘못된 JSON 본문 안내', async () => {
     assert.equal(await res.text(), 'JSON 본문을 읽을 수 없습니다. 형식을 확인해주세요.');
   });
 });
+
+// ---------------------------------------------------------------------------
+// mode: 도보·택시·auto 키워드 통합 테스트
+// ---------------------------------------------------------------------------
+
+test('mode=walk: 보행자 API만 호출하고 도보 안내', async () => {
+  await withMockFetch({}, async (calls) => {
+    const url = transitUrl({ lat: 35.1374, lng: 129.0632, dest: '부산역', mode: 'walk' });
+    const res = await worker.fetch(new Request(url), ENV);
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), '부산역까지 도보로 약 25분(약 1.3km) 걸립니다.');
+    assert.equal(calls.tmap.length, 0);
+    assert.equal(calls.tmapCar.length, 0);
+    assert.equal(calls.tmapWalk.length, 1);
+    assert.equal(calls.tmapWalk[0].headers.appKey, 'test-tmap-key');
+    assert.equal(calls.tmapWalk[0].body.startX, '129.0632');
+    assert.equal(calls.tmapWalk[0].body.startY, '35.1374');
+    assert.equal(calls.tmapWalk[0].body.endX, '129.0414');
+    assert.equal(calls.tmapWalk[0].body.endY, '35.1151');
+    assert.equal(calls.tmapWalk[0].body.reqCoordType, 'WGS84GEO');
+    assert.equal(calls.tmapWalk[0].body.resCoordType, 'WGS84GEO');
+    assert.equal(calls.tmapWalk[0].body.endName, '부산역');
+  });
+});
+
+test('mode=car / taxi: 자동차 API만 호출하고 차·택시 안내', async () => {
+  for (const mode of ['car', 'taxi']) {
+    await withMockFetch({}, async (calls) => {
+      const url = transitUrl({ lat: 35.1374, lng: 129.0632, origin: '서면역', dest: '부산역', mode });
+      const res = await worker.fetch(new Request(url), ENV);
+      assert.equal(res.status, 200);
+      assert.equal(await res.text(), '서면역에서 부산역까지 차나 택시로 약 24분(약 12.3km) 걸립니다.');
+      assert.equal(calls.tmap.length, 0);
+      assert.equal(calls.tmapWalk.length, 0);
+      assert.equal(calls.tmapCar.length, 1);
+      assert.equal(calls.tmapCar[0].body.startX, '129.0593');
+      assert.equal(calls.tmapCar[0].body.startY, '35.1575');
+      assert.equal(calls.tmapCar[0].body.endX, '129.0414');
+      assert.equal(calls.tmapCar[0].body.endY, '35.1151');
+      assert.equal(calls.tmapCar[0].body.reqCoordType, 'WGS84GEO');
+      assert.equal(calls.tmapCar[0].body.endName, '부산역');
+    });
+  }
+});
+
+test('auto: dest 끝 "도보"·"걸어서" 키워드 감지 → 도보 모드로 검색어에서 제거', async () => {
+  await withMockFetch({}, async (calls) => {
+    const url = transitUrl({ lat: 35.1374, lng: 129.0632, dest: '부산역까지 도보' });
+    const res = await worker.fetch(new Request(url), ENV);
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), '부산역까지 도보로 약 25분(약 1.3km) 걸립니다.');
+    assert.deepEqual(calls.kakao.map((c) => c.query), ['부산역']);
+    assert.equal(calls.tmap.length, 0);
+    assert.equal(calls.tmapCar.length, 0);
+    assert.equal(calls.tmapWalk.length, 1);
+  });
+  await withMockFetch({}, async (calls) => {
+    const url = transitUrl({ lat: 35.1374, lng: 129.0632, dest: '걸어서 부산역' });
+    const res = await worker.fetch(new Request(url), ENV);
+    assert.equal(res.status, 200);
+    assert.match(await res.text(), /^부산역까지 도보로 약 25분/);
+    assert.deepEqual(calls.kakao.map((c) => c.query), ['부산역']);
+    assert.equal(calls.tmap.length, 0);
+    assert.equal(calls.tmapWalk.length, 1);
+  });
+});
+
+test('auto: dest "택시"·"차로" 키워드 감지 → 차량 모드', async () => {
+  await withMockFetch({}, async (calls) => {
+    const url = transitUrl({ lat: 35.1374, lng: 129.0632, dest: '부산역까지 택시' });
+    const res = await worker.fetch(new Request(url), ENV);
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), '부산역까지 차나 택시로 약 24분(약 12.3km) 걸립니다.');
+    assert.deepEqual(calls.kakao.map((c) => c.query), ['부산역']);
+    assert.equal(calls.tmap.length, 0);
+    assert.equal(calls.tmapCar.length, 1);
+    assert.equal(calls.tmapWalk.length, 0);
+  });
+  await withMockFetch({}, async (calls) => {
+    const url = transitUrl({ lat: 35.1374, lng: 129.0632, dest: '부산역 차로' });
+    const res = await worker.fetch(new Request(url), ENV);
+    assert.equal(res.status, 200);
+    assert.match(await res.text(), /^부산역까지 차나 택시로 약 24분/);
+    assert.deepEqual(calls.kakao.map((c) => c.query), ['부산역']);
+    assert.equal(calls.tmap.length, 0);
+    assert.equal(calls.tmapCar.length, 1);
+  });
+});
+
+test('mode=all: 대중교통 + 택시 + 도보 3가지 비교', async () => {
+  await withMockFetch({}, async (calls) => {
+    const url = transitUrl({ lat: 35.1374, lng: 129.0632, dest: '부산역', mode: 'all' });
+    const res = await worker.fetch(new Request(url), ENV);
+    assert.equal(res.status, 200);
+    const text = await res.text();
+    assert.equal(
+      text.startsWith('부산역까지 대중교통으로 약 32분(택시로는 약 24분, 도보로는 약 25분) 걸립니다. '),
+      true,
+    );
+    assert.equal(calls.tmap.length, 1);
+    assert.equal(calls.tmapCar.length, 1);
+    assert.equal(calls.tmapWalk.length, 1);
+  });
+});
+
+test('auto: 자동차 API가 실패해도 대중교통 안내는 정상', async () => {
+  await withSilencedConsoleError(async () => {
+    await withMockFetch({ tmapCarStatus: 500 }, async () => {
+      const result = await handleTransit(
+        { lat: 35.1374, lng: 129.0632, dest: '부산역' },
+        ENV,
+        NOW,
+      );
+      assert.equal(result.ok, true);
+      assert.equal(result.speech, EXPECTED_TRANSIT_ONLY_SPEECH);
+      assert.equal(result.routes.car, undefined);
+      assert.equal(result.summary.totalMinutes, 32);
+    });
+  });
+});
+
+test('mode=walk + arriveBy: 도보 소요시간 기준 권장 출발 시각', async () => {
+  await withMockFetch({}, async () => {
+    const result = await handleTransit(
+      { lat: 35.1374, lng: 129.0632, dest: '부산역', mode: 'walk', arriveBy: '16:00' },
+      ENV,
+      NOW,
+    );
+    assert.equal(result.ok, true);
+    assert.equal(result.mode, 'walk');
+    assert.equal(
+      result.speech,
+      '부산역까지 도보로 약 25분(약 1.3km) 걸립니다. ' +
+        '70분 뒤인 오후 3시 30분까지 출발하시면 오후 3시 55분쯤 도착합니다.',
+    );
+    assert.equal(result.summary.arriveBy.recommendedDeparture, '2026-12-22T15:30:00+09:00');
+    assert.equal(result.summary.arriveBy.isLate, false);
+  });
+});
+
+test('mode=car + arriveBy: 차량 소요시간 기준 권장 출발 시각', async () => {
+  await withMockFetch({}, async () => {
+    const result = await handleTransit(
+      { lat: 35.1374, lng: 129.0632, dest: '부산역', mode: 'car', arriveBy: '16:00' },
+      ENV,
+      NOW,
+    );
+    assert.equal(result.mode, 'car');
+    assert.equal(
+      result.speech,
+      '부산역까지 차나 택시로 약 24분(약 12.3km) 걸립니다. ' +
+        '71분 뒤인 오후 3시 31분까지 출발하시면 오후 3시 55분쯤 도착합니다.',
+    );
+    assert.equal(result.summary.arriveBy.recommendedDeparture, '2026-12-22T15:31:00+09:00');
+  });
+});
+
+test('format=json: mode=walk 응답 구조', async () => {
+  await withMockFetch({}, async () => {
+    const url = transitUrl({ lat: 35.1374, lng: 129.0632, dest: '부산역', mode: 'walk', format: 'json' });
+    const res = await worker.fetch(new Request(url), ENV);
+    assert.equal(res.status, 200);
+    const payload = await res.json();
+    assert.equal(payload.mode, 'walk');
+    assert.equal(payload.requestedMode, 'walk');
+    assert.equal(payload.speech, '부산역까지 도보로 약 25분(약 1.3km) 걸립니다.');
+    assert.equal(payload.summary.mode, 'walk');
+    assert.equal(payload.summary.totalMinutes, 25);
+    assert.equal(payload.summary.totalSeconds, 1500);
+    assert.equal(payload.summary.distanceMeters, 1320);
+    assert.equal(payload.summary.distanceText, '1.3km');
+    assert.equal(payload.routes.walk.totalMinutes, 25);
+    assert.equal(payload.itinerary, null);
+    assert.equal(payload.error, null);
+  });
+});
+
+test('format=json: auto는 mode "transit+car"와 routes에 두 수단 요약', async () => {
+  await withMockFetch({}, async () => {
+    const url = transitUrl({ lat: 35.1374, lng: 129.0632, dest: '부산역', format: 'json' });
+    const res = await worker.fetch(new Request(url), ENV);
+    const payload = await res.json();
+    assert.equal(payload.mode, 'transit+car');
+    assert.equal(payload.requestedMode, 'auto');
+    assert.equal(payload.routes.transit.totalMinutes, 32);
+    assert.equal(payload.routes.car.totalMinutes, 24);
+    assert.equal(payload.routes.car.distanceMeters, 12300);
+    assert.equal(payload.summary.mode, 'transit');
+    assert.equal(payload.itinerary.length, 4);
+  });
+});
+
+test('format=json: mode=car 응답 구조', async () => {
+  await withMockFetch({}, async () => {
+    const url = transitUrl({ lat: 35.1374, lng: 129.0632, dest: '부산역', mode: 'taxi', format: 'json' });
+    const res = await worker.fetch(new Request(url), ENV);
+    const payload = await res.json();
+    assert.equal(payload.mode, 'car');
+    assert.equal(payload.requestedMode, 'car');
+    assert.equal(payload.speech, '부산역까지 차나 택시로 약 24분(약 12.3km) 걸립니다.');
+    assert.equal(payload.summary.mode, 'car');
+    assert.equal(payload.summary.totalMinutes, 24);
+    assert.equal(payload.summary.distanceText, '12.3km');
+    assert.equal(payload.routes.car.totalSeconds, 1440);
+    assert.equal(payload.itinerary, null);
+  });
+});
+
+test('mode=walk 실패 시 한국어 안내 (보행자 API 500)', async () => {
+  await withSilencedConsoleError(async () => {
+    await withMockFetch({ tmapWalkStatus: 500 }, async () => {
+      const res = await worker.fetch(
+        new Request(transitUrl({ lat: 35.1374, lng: 129.0632, dest: '부산역', mode: 'walk' })),
+        ENV,
+      );
+      assert.equal(res.status, 200);
+      assert.equal(await res.text(), '도보 경로를 불러오지 못했습니다. 잠시 후 다시 시도해주세요.');
+    });
+  });
+});
+
+test('mode=walk 경로 없음 안내', async () => {
+  await withSilencedConsoleError(async () => {
+    await withMockFetch({ tmapWalkResponse: { type: 'FeatureCollection', features: [] } }, async () => {
+      const res = await worker.fetch(
+        new Request(transitUrl({ lat: 35.1374, lng: 129.0632, dest: '부산역', mode: 'walk' })),
+        ENV,
+      );
+      assert.equal(res.status, 200);
+      assert.equal(await res.text(), '부산역까지 가는 도보 경로를 찾지 못했습니다.');
+    });
+  });
+});
+
+test('mode=car 실패 시 한국어 안내 (자동차 API 500)', async () => {
+  await withSilencedConsoleError(async () => {
+    await withMockFetch({ tmapCarStatus: 500 }, async () => {
+      const res = await worker.fetch(
+        new Request(transitUrl({ lat: 35.1374, lng: 129.0632, dest: '부산역', mode: 'car' })),
+        ENV,
+      );
+      assert.equal(res.status, 200);
+      assert.equal(await res.text(), '차량 경로를 불러오지 못했습니다. 잠시 후 다시 시도해주세요.');
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 엔드포인트 통합 테스트 (fetch 모킹) — 기존 체크 계속
+// ---------------------------------------------------------------------------
 
 test('GET /health', async () => {
   const res = await worker.fetch(new Request('https://worker.example/health'), ENV);

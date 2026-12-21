@@ -7,6 +7,7 @@ import worker, {
   buildLegsSentence,
   buildSpeech,
   computeArriveBy,
+  extractArriveByFromDest,
   extractModeFromDest,
   formatDistance,
   formatDurationMinutes,
@@ -22,6 +23,8 @@ import worker, {
   parseOdsaySubPath,
   parseTimeExpression,
   parseTmapRoute,
+  splitOriginFromDest,
+  stripDestParticle,
 } from '../src/index.js';
 
 // 2026-12-22 14:20:00 KST (UTC 05:20)
@@ -47,6 +50,12 @@ const PLACES = {
     x: '129.1589',
     y: '35.1631',
     road_address_name: '부산 해운대구 해운대로 626',
+  },
+  광안리: {
+    place_name: '광안리',
+    x: '129.1186',
+    y: '35.153',
+    road_address_name: '부산 수영구 광안동',
   },
 };
 
@@ -664,9 +673,66 @@ test('현재 위치 표현 판별', () => {
   assert.equal(isCurrentLocationPhrase('지금 위치'), true);
   assert.equal(isCurrentLocationPhrase('여기'), true);
   assert.equal(isCurrentLocationPhrase('여기서 출발'), true);
+  assert.equal(isCurrentLocationPhrase('여기서'), true);
+  assert.equal(isCurrentLocationPhrase('여기에서'), true);
+  assert.equal(isCurrentLocationPhrase('여기서부터'), true);
+  assert.equal(isCurrentLocationPhrase('현재 위치에서'), true);
   assert.equal(isCurrentLocationPhrase('서면역'), false);
   assert.equal(isCurrentLocationPhrase('해운대역'), false);
   assert.equal(isCurrentLocationPhrase('서울역'), false);
+});
+
+// ---------------------------------------------------------------------------
+// 한 줄 자연어 분리 ("출발지에서 도착지", "도착지 3시까지")
+// ---------------------------------------------------------------------------
+
+test('dest 한 줄 분리: "출발지에서 도착지"', () => {
+  assert.deepEqual(splitOriginFromDest('해운대역에서 서면역'), { origin: '해운대역', dest: '서면역' });
+  assert.deepEqual(splitOriginFromDest('부산역에서 광안리까지'), { origin: '부산역', dest: '광안리까지' });
+  assert.deepEqual(splitOriginFromDest('현재 위치에서 서면역'), { origin: '현재 위치', dest: '서면역' });
+  assert.deepEqual(splitOriginFromDest('내 위치에서 서면역'), { origin: '내 위치', dest: '서면역' });
+  assert.deepEqual(splitOriginFromDest('여기에서 서면역'), { origin: '여기', dest: '서면역' });
+  assert.deepEqual(splitOriginFromDest('여기서 서면역'), { origin: '여기서', dest: '서면역' });
+  assert.deepEqual(splitOriginFromDest('부산 에서 서면'), { origin: '부산', dest: '서면' });
+  // "에서" 뒤에 공백이 없거나 도착지가 없으면 나누지 않는다
+  assert.deepEqual(splitOriginFromDest('부산역에서서면역'), { origin: '', dest: '부산역에서서면역' });
+  assert.deepEqual(splitOriginFromDest('부산역에서'), { origin: '', dest: '부산역에서' });
+  assert.deepEqual(splitOriginFromDest('서면역'), { origin: '', dest: '서면역' });
+  assert.deepEqual(splitOriginFromDest(''), { origin: '', dest: '' });
+});
+
+test('dest 끝 조사 정리: 까지·으로·로·요', () => {
+  assert.equal(stripDestParticle('광안리까지'), '광안리');
+  assert.equal(stripDestParticle('광안리로'), '광안리');
+  assert.equal(stripDestParticle('서면역으로'), '서면역');
+  assert.equal(stripDestParticle('광안리까지요'), '광안리');
+  assert.equal(stripDestParticle('광안리요'), '광안리');
+  assert.equal(stripDestParticle('부산역'), '부산역');
+  // 도로명처럼 "로"로 끝나는 지명은 건드리지 않는다
+  assert.equal(stripDestParticle('중앙대로'), '중앙대로');
+  assert.equal(stripDestParticle('수영로'), '수영로');
+  assert.equal(stripDestParticle(''), '');
+});
+
+test('dest 한 줄 분리: 도착 시각("...까지")', () => {
+  assert.deepEqual(extractArriveByFromDest('오후 3시까지 서면역'), { arriveBy: '오후 3시', dest: '서면역' });
+  assert.deepEqual(extractArriveByFromDest('서면역 3시까지'), { arriveBy: '3시', dest: '서면역' });
+  assert.deepEqual(extractArriveByFromDest('서면역 3시 반까지'), { arriveBy: '3시 반', dest: '서면역' });
+  assert.deepEqual(extractArriveByFromDest('서면역 오후 3시까지'), { arriveBy: '오후 3시', dest: '서면역' });
+  assert.deepEqual(extractArriveByFromDest('서면역 16:00까지'), { arriveBy: '16:00', dest: '서면역' });
+  assert.deepEqual(extractArriveByFromDest('정오까지 서면역'), { arriveBy: '정오', dest: '서면역' });
+  assert.deepEqual(extractArriveByFromDest('해운대역에서 서면역 3시까지'), {
+    arriveBy: '3시',
+    dest: '해운대역에서 서면역',
+  });
+  assert.deepEqual(extractArriveByFromDest('밤 11시까지 서면역'), { arriveBy: '밤 11시', dest: '서면역' });
+  // 지명 속 숫자·"까지" 목적지 조사·시각만 있는 문장은 시각으로 오인하지 않는다
+  assert.deepEqual(extractArriveByFromDest('2호선 서면역'), { arriveBy: '', dest: '2호선 서면역' });
+  assert.deepEqual(extractArriveByFromDest('2호선 서면역까지'), { arriveBy: '', dest: '2호선 서면역까지' });
+  assert.deepEqual(extractArriveByFromDest('100번 버스까지'), { arriveBy: '', dest: '100번 버스까지' });
+  assert.deepEqual(extractArriveByFromDest('부산역까지'), { arriveBy: '', dest: '부산역까지' });
+  assert.deepEqual(extractArriveByFromDest('오후 3시까지'), { arriveBy: '', dest: '오후 3시까지' });
+  assert.deepEqual(extractArriveByFromDest(''), { arriveBy: '', dest: '' });
 });
 
 // ---------------------------------------------------------------------------
@@ -1245,6 +1311,158 @@ test('mode=all: 대중교통 + 택시 + 도보 3가지 비교', async () => {
     assert.equal(calls.tmap.length, 1);
     assert.equal(calls.tmapCar.length, 1);
     assert.equal(calls.tmapWalk.length, 1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 한 줄 자연어 분리 통합 테스트 (dest에 출발지·도착 시각이 섞여 들어온 경우)
+// ---------------------------------------------------------------------------
+
+test('dest "해운대역에서 서면역": 출발지·목적지 자동 분리 후 검색', async () => {
+  await withMockFetch({}, async (calls) => {
+    const url = transitUrl({ lat: 35.1374, lng: 129.0632, dest: '해운대역에서 서면역', mode: 'transit' });
+    const res = await worker.fetch(new Request(url), ENV);
+    assert.equal(res.status, 200);
+    const text = await res.text();
+    assert.equal(text.startsWith('해운대역에서 서면역까지 대중교통으로 약 32분 걸립니다.'), true);
+    assert.deepEqual(calls.kakao.map((c) => c.query), ['해운대역', '서면역']);
+    // 출발지(해운대역) 좌표가 TMAP start가 된다
+    assert.equal(calls.tmap[0].body.startX, '129.1589');
+    assert.equal(calls.tmap[0].body.startY, '35.1631');
+    assert.equal(calls.tmap[0].body.endX, '129.0593');
+    assert.equal(calls.tmap[0].body.endY, '35.1575');
+    // 목적지 검색은 출발지(해운대역) 좌표 기준
+    assert.equal(calls.kakao[1].url.searchParams.get('x'), '129.1589');
+    assert.equal(calls.kakao[1].url.searchParams.get('y'), '35.1631');
+  });
+});
+
+test('dest "부산역에서 광안리까지": 끝 조사 "까지" 정리 후 검색', async () => {
+  await withMockFetch({}, async (calls) => {
+    const url = transitUrl({ lat: 35.1374, lng: 129.0632, dest: '부산역에서 광안리까지', mode: 'transit' });
+    const res = await worker.fetch(new Request(url), ENV);
+    assert.equal(res.status, 200);
+    assert.equal((await res.text()).startsWith('부산역에서 광안리까지 대중교통으로 약 32분 걸립니다.'), true);
+    assert.deepEqual(calls.kakao.map((c) => c.query), ['부산역', '광안리']);
+    assert.equal(calls.tmap[0].body.startX, '129.0414');
+    assert.equal(calls.tmap[0].body.startY, '35.1151');
+    assert.equal(calls.tmap[0].body.endX, '129.1186');
+    assert.equal(calls.tmap[0].body.endY, '35.153');
+  });
+});
+
+test('dest "현재 위치에서 서면역"·"여기서 서면역": 현재 GPS를 출발지로 사용', async () => {
+  for (const dest of ['현재 위치에서 서면역', '내 위치에서 서면역', '여기에서 서면역', '여기서 서면역']) {
+    await withMockFetch({}, async (calls) => {
+      const url = transitUrl({ lat: 35.1374, lng: 129.0632, dest, mode: 'transit' });
+      const res = await worker.fetch(new Request(url), ENV);
+      assert.equal(res.status, 200);
+      const text = await res.text();
+      assert.equal(text.startsWith('서면역까지 대중교통으로 약 32분 걸립니다.'), true);
+      assert.deepEqual(calls.kakao.map((c) => c.query), ['서면역']);
+      assert.equal(calls.tmap[0].body.startX, '129.0632');
+      assert.equal(calls.tmap[0].body.startY, '35.1374');
+      assert.equal(calls.tmap[0].body.endX, '129.0593');
+      assert.equal(calls.tmap[0].body.endY, '35.1575');
+    });
+  }
+});
+
+test('dest "해운대역에서 서면역까지 도보": 수단 키워드 + 출발지 분리 동시 처리', async () => {
+  await withMockFetch({}, async (calls) => {
+    const url = transitUrl({ lat: 35.1374, lng: 129.0632, dest: '해운대역에서 서면역까지 도보' });
+    const res = await worker.fetch(new Request(url), ENV);
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), '해운대역에서 서면역까지 도보로 약 25분(약 1.3km) 걸립니다.');
+    assert.deepEqual(calls.kakao.map((c) => c.query), ['해운대역', '서면역']);
+    assert.equal(calls.tmap.length, 0);
+    assert.equal(calls.tmapWalk.length, 1);
+    assert.equal(calls.tmapWalk[0].body.startX, '129.1589');
+    assert.equal(calls.tmapWalk[0].body.endX, '129.0593');
+  });
+});
+
+test('dest "해운대역에서 서면역 3시까지": origin 분리 + arriveBy 분리', async () => {
+  await withMockFetch({}, async (calls) => {
+    const result = await handleTransit(
+      { lat: 35.1374, lng: 129.0632, dest: '해운대역에서 서면역 3시까지', mode: 'transit' },
+      ENV,
+      NOW,
+    );
+    assert.equal(result.ok, true);
+    assert.equal(result.origin.name, '해운대역');
+    assert.equal(result.origin.source, 'search');
+    assert.equal(result.origin.specified, true);
+    assert.equal(result.destination.name, '서면역');
+    assert.deepEqual(calls.kakao.map((c) => c.query), ['해운대역', '서면역']);
+    assert.equal(result.summary.arriveBy.requested, '3시');
+    assert.equal(result.summary.arriveBy.parsed, true);
+    assert.equal(result.summary.arriveBy.targetTime, '2026-12-22T15:00:00+09:00');
+    assert.equal(result.speech.startsWith('해운대역에서 서면역까지 대중교통으로 약 32분 걸립니다.'), true);
+    assert.equal(
+      result.speech.endsWith('3분 뒤인 오후 2시 23분까지 출발하시면 오후 2시 55분쯤 도착합니다.'),
+      true,
+    );
+  });
+});
+
+test('dest "오후 3시까지 서면역": arriveBy 자동 분리', async () => {
+  await withMockFetch({}, async (calls) => {
+    const result = await handleTransit(
+      { lat: 35.1374, lng: 129.0632, dest: '오후 3시까지 서면역', mode: 'transit' },
+      ENV,
+      NOW,
+    );
+    assert.equal(result.ok, true);
+    assert.equal(result.destination.name, '서면역');
+    assert.equal(result.origin.source, 'current');
+    assert.deepEqual(calls.kakao.map((c) => c.query), ['서면역']);
+    assert.equal(result.summary.arriveBy.requested, '오후 3시');
+    assert.equal(result.summary.arriveBy.targetTime, '2026-12-22T15:00:00+09:00');
+    assert.equal(
+      result.speech.endsWith('3분 뒤인 오후 2시 23분까지 출발하시면 오후 2시 55분쯤 도착합니다.'),
+      true,
+    );
+  });
+});
+
+test('origin 파라미터가 이미 있으면 dest의 "A에서 B"를 분리하지 않는다', async () => {
+  await withMockFetch({}, async (calls) => {
+    const url = transitUrl({
+      lat: 35.1374,
+      lng: 129.0632,
+      origin: '서면역',
+      dest: '해운대역에서 부산역',
+      mode: 'transit',
+    });
+    const res = await worker.fetch(new Request(url), ENV);
+    assert.equal(res.status, 200);
+    assert.equal(
+      await res.text(),
+      '목적지 "해운대역에서 부산역"을 찾지 못했습니다. 다른 이름으로 다시 말해보세요.',
+    );
+    assert.deepEqual(calls.kakao.map((c) => c.query), ['서면역', '해운대역에서 부산역']);
+  });
+});
+
+test('arriveBy 파라미터가 이미 있으면 dest의 시각 표현을 건드리지 않는다', async () => {
+  await withMockFetch({}, async (calls) => {
+    const result = await handleTransit(
+      {
+        lat: 35.1374,
+        lng: 129.0632,
+        dest: '오후 3시까지 서면역',
+        arriveBy: '16:00',
+        mode: 'transit',
+      },
+      ENV,
+      NOW,
+    );
+    assert.equal(result.ok, false);
+    assert.equal(result.code, 'destination_not_found');
+    // 시각 분리를 하지 않고 dest 전체가 검색어로 나간다
+    assert.deepEqual(calls.kakao.map((c) => c.query), ['오후 3시까지 서면역']);
+    assert.equal(calls.tmap.length, 0);
   });
 });
 

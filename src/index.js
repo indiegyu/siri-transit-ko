@@ -303,6 +303,112 @@ export function isCurrentLocationPhrase(value) {
 }
 
 // ---------------------------------------------------------------------------
+// 한 줄 자연어 목적지 분리 ("출발지에서 도착지", "도착지 3시까지")
+// ---------------------------------------------------------------------------
+
+// 명확한 시각 표기만 인정한다: ":"(콜론)이 있거나 "시"(+ "분"/"반")가 있는 표현.
+// "2호선 서면역", "100번 버스"처럼 지명에 들어간 숫자를 시각으로 오인하지 않기 위함.
+const CLOCK_EXPR =
+  '(?:(?:오전|오후|아침|새벽|점심|낮|저녁|밤)?\\s*' +
+  '(?:\\d{1,2}\\s*[:：]\\s*\\d{1,2}' +
+  '|\\d{1,2}\\s*시(?:\\s*(?:\\d{1,2}\\s*분|반))?' +
+  '|(?:열한|열두|열|한|두|세|네|다섯|여섯|일곱|여덟|아홉)\\s*시(?:\\s*(?:\\d{1,2}\\s*분|반))?)' +
+  '|정오|자정)';
+const CLOCK_UNTIL_EXPR = `(?:${CLOCK_EXPR}\\s*까지)`;
+// "오후 3시까지"에서 "3시까지"만 떼어내면 목적지에 "오후"가 남는다. 그런 꼬리를 막는다.
+const PERIOD_TAIL_RE = /(?:오전|오후|아침|새벽|점심|낮|저녁|밤)\s*$/u;
+
+/**
+ * dest 한 줄에 "오후 3시까지 서면역" / "서면역 3시까지"처럼 도착 희망 시각이
+ * 붙어 있으면 arriveBy와 목적지로 분리합니다. 명확한 시각 표기 + "까지"만 인식합니다.
+ * 예: "오후 3시까지 서면역" -> { arriveBy: '오후 3시', dest: '서면역' }
+ *     "서면역 3시까지"     -> { arriveBy: '3시', dest: '서면역' }
+ *     "2호선 서면역까지"   -> { arriveBy: '', dest: '2호선 서면역까지' } (분리 안 함)
+ */
+export function extractArriveByFromDest(dest) {
+  const text = cleanName(dest);
+  if (!text) return { arriveBy: '', dest: text };
+
+  const prefix = text.match(new RegExp(`^(${CLOCK_UNTIL_EXPR})\\s+(.+)$`, 'u'));
+  if (prefix) {
+    const arriveBy = cleanName(prefix[1].replace(/\s*까지$/u, ''));
+    const rest = cleanName(prefix[2]);
+    if (rest && parseTimeExpression(arriveBy)) return { arriveBy, dest: rest };
+  }
+
+  const suffix = text.match(new RegExp(`^(.+?)\\s*(${CLOCK_UNTIL_EXPR})$`, 'u'));
+  if (suffix) {
+    const arriveBy = cleanName(suffix[2].replace(/\s*까지$/u, ''));
+    const rest = cleanName(suffix[1]);
+    if (rest && !PERIOD_TAIL_RE.test(rest) && parseTimeExpression(arriveBy)) {
+      return { arriveBy, dest: rest };
+    }
+  }
+
+  return { arriveBy: '', dest: text };
+}
+
+/**
+ * dest 한 줄에 "출발지에서 도착지"가 함께 들어온 경우 출발지와 목적지로 분리합니다.
+ * "에서"가 장소 이름 안에 들어가는 경우를 깨지 않도록 "에서" 뒤에 공백이 있는
+ * 경우만 경계로 봅니다. "여기서 서면역"은 별도 패턴으로 처리합니다.
+ * 예: "해운대역에서 서면역" -> { origin: '해운대역', dest: '서면역' }
+ *     "여기서 서면역"     -> { origin: '여기서', dest: '서면역' }
+ *     "부산역에서"        -> { origin: '', dest: '부산역에서' } (분리 안 함)
+ */
+export function splitOriginFromDest(dest) {
+  const text = cleanName(dest);
+  if (!text) return { origin: '', dest: text };
+
+  const fromHere = text.match(/^(여기서부터|여기서)\s+(.+)$/u);
+  if (fromHere) {
+    const rest = cleanName(fromHere[2]);
+    if (rest) return { origin: fromHere[1], dest: rest };
+  }
+
+  const split = text.match(/^(.+?)\s*에서\s+(.+)$/u);
+  if (split) {
+    const origin = cleanName(split[1]);
+    const rest = cleanName(split[2]);
+    if (origin && rest) return { origin, dest: rest };
+  }
+
+  return { origin: '', dest: text };
+}
+
+/**
+ * 목적지 끝 조사 정리: "광안리까지" -> "광안리", "광안리로" -> "광안리",
+ * "서면역으로" -> "서면역". 도로명처럼 "로"로 끝나는 지명을 망가뜨리지 않도록
+ * 받침 없는 글자 뒤의 "로"이면서 "대로"로 끝나지 않을 때만 뗍니다.
+ */
+export function stripDestParticle(value) {
+  let text = cleanName(value);
+  if (!text) return '';
+  for (let i = 0; i < 2; i += 1) {
+    let m = text.match(/^(.*\S)\s*(?:까지요|까지|부터|으로)$/u);
+    if (m) {
+      text = cleanName(m[1]);
+      continue;
+    }
+    m = text.match(/^(.+?)\s*요$/u);
+    if (m && cleanName(m[1]).length >= 2) {
+      text = cleanName(m[1]);
+      continue;
+    }
+    m = text.match(/^(.+?)\s*로$/u);
+    if (m) {
+      const stem = cleanName(m[1]);
+      if (stem.length >= 2 && !stem.endsWith('대') && !/\d$/.test(stem) && !hasBatchim(stem)) {
+        text = stem;
+        continue;
+      }
+    }
+    break;
+  }
+  return text;
+}
+
+// ---------------------------------------------------------------------------
 // 이동 수단(mode) 파라미터 · 목적지 키워드 자동 감지
 // ---------------------------------------------------------------------------
 
@@ -1041,7 +1147,44 @@ export async function handleTransit(params, env, nowMs = Date.now()) {
     requestedMode === 'auto'
       ? extractModeFromDest(rawDest)
       : { mode: null, keyword: null, dest: rawDest };
-  const destQuery = keywordInfo.dest;
+
+  // 한 줄 자연어 분리: dest에 "출발지에서 도착지", "오후 3시까지 도착지",
+  // "도착지 3시까지"가 섞여 들어온 경우 origin/arriveBy로 나눈다.
+  // origin 또는 arriveBy 파라미터가 이미 있으면 그 값을 그대로 둔다.
+  let destQuery = keywordInfo.dest;
+  let originPhrase = cleanName(params?.origin);
+  let arriveByRaw = cleanName(params?.arriveBy);
+  let splitOccurred = false;
+
+  if (!arriveByRaw && destQuery) {
+    const timeSplit = extractArriveByFromDest(destQuery);
+    if (timeSplit.arriveBy) {
+      arriveByRaw = timeSplit.arriveBy;
+      destQuery = timeSplit.dest;
+      splitOccurred = true;
+    }
+  }
+  if (!originPhrase && destQuery) {
+    const originSplit = splitOriginFromDest(destQuery);
+    if (originSplit.origin) {
+      originPhrase = originSplit.origin;
+      destQuery = originSplit.dest;
+      splitOccurred = true;
+    }
+  }
+  if (!arriveByRaw && destQuery) {
+    const timeSplit = extractArriveByFromDest(destQuery);
+    if (timeSplit.arriveBy) {
+      arriveByRaw = timeSplit.arriveBy;
+      destQuery = timeSplit.dest;
+      splitOccurred = true;
+    }
+  }
+  if (splitOccurred) {
+    const cleanedDest = stripDestParticle(destQuery);
+    if (cleanedDest) destQuery = cleanedDest;
+  }
+
   if (!destQuery) {
     return errorResult(
       'missing_destination',
@@ -1065,7 +1208,6 @@ export async function handleTransit(params, env, nowMs = Date.now()) {
     );
   }
 
-  const originPhrase = cleanName(params?.origin);
   const useCurrentOrigin = isCurrentLocationPhrase(originPhrase);
   const hasCurrentCoords =
     Number.isFinite(params?.lat) &&
@@ -1244,7 +1386,6 @@ export async function handleTransit(params, env, nowMs = Date.now()) {
   }
 
   // 4) 도착 희망 시각 계산 + 시리 문장 생성
-  const arriveByRaw = cleanName(params?.arriveBy);
   const computeArrive = (seconds) => (arriveByRaw ? computeArriveBy(arriveByRaw, seconds, nowMs) : null);
 
   const transitArrive = transitItinerary ? computeArrive(transitItinerary.totalTime) : null;
